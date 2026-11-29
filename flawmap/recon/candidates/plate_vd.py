@@ -21,8 +21,8 @@ import cv2
 import numpy as np
 
 from ...anchor.parametric import CHARTS
+from ...utils.timing import STEPS as STEP_TIMES
 from ..envmap import pole_soften
-from ...export.bundle import atlas_layout
 from ..render import PlateRaster, atlas_sampler
 from .base import Candidate
 from .plate_fit import ENV_H, ENV_W, SH_RES, FaceSamples, PlateAppearance
@@ -38,7 +38,7 @@ class _PlateVD(Candidate):
     proxy = False
 
     def _face_rect(self):
-        lay = atlas_layout(self.ctx.model)
+        lay = self.ctx.bundle_layout()
         x0, y0, res = lay[self.ctx.face]
         w, l = self.ctx.model.chart_size(self.ctx.face)
         return int(x0), int(y0), int(np.ceil(w / res)), int(np.ceil(l / res)), res
@@ -50,7 +50,8 @@ class _PlateVD(Candidate):
         x0, y0, w, h, res = self._face_rect()
         base_img = atlas[y0:y0 + h, x0:x0 + w].copy()
         app = PlateAppearance(ctx, self.kind, base_img, res, proxy=self.proxy)
-        samples = FaceSamples(ctx, ctx.train_frames)
+        with STEP_TIMES("c1_samples"):
+            samples = FaceSamples(ctx, ctx.train_frames)
         losses = app.fit(samples, steps=STEPS)
         new = atlas.copy()
         new[y0:y0 + h, x0:x0 + w] = app.base_image()
@@ -67,7 +68,7 @@ class _PlateVD(Candidate):
     def load(self) -> None:
         ctx = self.ctx
         tex = cv2.cvtColor(cv2.imread(str(self.art / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        self.sample = atlas_sampler(tex, atlas_layout(ctx.model), ctx.model)
+        self.sample = atlas_sampler(tex, ctx.bundle_layout(), ctx.model)
         x0, y0, w, h, res = self._face_rect()
         js = json.loads((self.art / "state.json").read_text())
         R = js.get("room_radius_mm")

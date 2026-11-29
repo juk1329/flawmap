@@ -43,12 +43,15 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from pathlib import Path
 
 import numpy as np
 
 from .c2_ulr import (BETA_NO_VAL, FADE, FADE_NO_VAL, JUMP_LIMIT, MIN_VIEW_SEP_DEG, N_VIEWS, RES, C2ULR, feather_mm, FaceGrid, feathered_alpha, pick_frames, rectified_frames,
                      choose_sep, stored_views_choice, turn_jump, views_for_sep, write_view)
+from ...utils.speed import fast
+from ...utils.timing import STEPS as STEP_TIMES
 from .plate_vd import C1SRM
 
 GAIN_RANGE = (0.7, 1.4)
@@ -68,12 +71,15 @@ class C7Hybrid(C2ULR):
     def fit(self) -> dict:
         ctx = self.ctx
         c1 = C1SRM(ctx)
-        c1_fit = c1.run_fit() if not c1.fitted() else c1.fit_stats()
-        c1.load()
+        with STEP_TIMES("c1"):
+            c1_fit = c1.run_fit() if not c1.fitted() else c1.fit_stats()
+            c1.load()
         for f in ("state.npz", "state.json", "texture.jpg", "model.glb"):
             shutil.copy2(c1.art / f, self.art / f)
+        t_views = time.perf_counter()
         fg = FaceGrid(ctx, RES)
-        pick, n_cands = pick_frames(ctx, fg.n, N_VIEWS)
+        with STEP_TIMES("c7_pick"):
+            pick, n_cands = pick_frames(ctx, fg.n, N_VIEWS)
         sel = fg.inside
         uv, P = fg.uv[sel], fg.P[sel]
         meta = []
@@ -95,7 +101,9 @@ class C7Hybrid(C2ULR):
                 "residual": {"offset": 0.5, "scale": 0.5, "base": "c1"}}
         info["active_views"], info["cover_views"] = stored_views_choice(self.art, meta)
         (self.art / "views.json").write_text(json.dumps(info))
-        tune, best = self.tune(info)
+        STEP_TIMES.add("c7_views", time.perf_counter() - t_views)
+        with STEP_TIMES("c7_tune"):
+            tune, best = self.tune(info)
         mad = [m["residual_mad"] for m in meta]
         return {"views": len(meta), "picked": len(pick), "candidates": n_cands, "val_psnr_by_fade_beta": tune, "fade_deg": list(best[0]),
                 "beta": best[1], "turn_jump_every_view": info["turn_jump_every_view"], "min_view_sep_deg": info["min_view_sep_deg"],
@@ -116,22 +124,30 @@ class C7Hybrid(C2ULR):
 
         def grid(sep):
             self.active, self.fixed = views_for_sep(self.vdirs, self.cover, quality, sep)
-            for fd in (FADES if self.ctx.val_frames else ()):
-                for b in BETAS:
+            settings = [(fd, b) for fd in (FADES if self.ctx.val_frames else ()) for b in BETAS]
+            if fast("c7grid"):
+                scores = self.grid_psnr_g(settings, self.ctx.val_frames)
+            else:
+                scores = []
+                for fd, b in settings:
                     self.fade, self.beta = fd, b
-                    v = heldout_scores(self.ctx, self.render, frames=self.ctx.val_frames).get("psnr_g")
-                    tune[f"{sep:g} deg apart, {fd[0]:g}-{fd[1]:g} deg, beta {b:g}"] = v
-                    if v is not None and v > best.get(sep, (None, -1.0))[1]:
-                        best[sep] = ((fd, b), v)
+                    scores.append(heldout_scores(self.ctx, self.render, frames=self.ctx.val_frames).get("psnr_g"))
+            for (fd, b), v in zip(settings, scores):
+                tune[f"{sep:g} deg apart, {fd[0]:g}-{fd[1]:g} deg, beta {b:g}"] = v
+                if v is not None and v > best.get(sep, (None, -1.0))[1]:
+                    best[sep] = ((fd, b), v)
             if sep not in best:                  # too short for validation blocks: the middle settings
                 best[sep] = ((FADE_NO_VAL, BETA_NO_VAL), None)
             self.fade, self.beta = best[sep][0]
 
-        grid(0.0)
-        jump = turn_jump(self)
+        with STEP_TIMES("c7_grid"):
+            grid(0.0)
+        with STEP_TIMES("c7_turntable"):
+            jump = turn_jump(self)
         sep = 0.0
         if jump > JUMP_LIMIT:
-            grid(MIN_VIEW_SEP_DEG)
+            with STEP_TIMES("c7_grid_sep"):
+                grid(MIN_VIEW_SEP_DEG)
             # without validation scores the smoother set is kept (the jump is what the eye sees)
             sep = choose_sep({k: v for k, (_, v) in best.items()}) if self.ctx.val_frames else MIN_VIEW_SEP_DEG
         self.active, self.fixed = views_for_sep(self.vdirs, self.cover, quality, sep)
@@ -172,6 +188,85 @@ class C7Hybrid(C2ULR):
                 corr = 0.0
             rgb[m] = np.clip(base + share[:, None] * ((ulr - self.r_off) / self.r_scale - corr), 0, 1)
         return rgb, h.hit.astype(np.float32)
+
+    # ------------------------------------------------------------------ the choice of settings, fast
+    def render_parts(self, view, need_c1v: bool) -> dict:
+        """What ``render`` computes that neither the fade nor beta changes: the plate's hits, the atlas
+        colours, C1 seen from the eye, the stored views' blend before the fade (``blend_parts``) and,
+        when ``need_c1v``, C1 seen from each blended view."""
+        h = self.raster.hits(view)
+        out = {"rgb": self.sample(h.chart, h.uv), "alpha": h.hit.astype(np.float32)}
+        m = h.chart == self.chart_i
+        out["m"] = m
+        if m.any():
+            d = h.to_cam[m]
+            n = h.normal[m]
+            uv = h.uv[m].astype(np.float32)
+            w = 2 * (d * n).sum(1, keepdims=True) * n - d
+            base = self.c1.app.render_face(uv, d.astype(np.float32), w.astype(np.float32))
+            extra = None
+            if need_c1v:
+                def extra(k, dk):
+                    wk = 2 * (dk * n).sum(1, keepdims=True) * n - dk
+                    return self.c1.app.render_face(uv, dk.astype(np.float32), wk.astype(np.float32))
+            parts = self.blend_parts(h.point[m], d, uv, view.center, extra)
+            out.update(base=base, parts=parts, resid=(parts[0] - self.r_off) / self.r_scale,
+                       dc=(base - parts[6]) if need_c1v else None)
+        return out
+
+    def render_from(self, rp: dict, fade, beta: float):
+        """``render`` for the settings ``fade``, ``beta`` from ``render_parts``: the same expressions as
+        ``render`` on the same numbers, so the same image bit for bit (tests/unit/test_speed_exact.py)."""
+        rgb, m = rp["rgb"].copy(), rp["m"]
+        if m.any():
+            share = self.share_of(rp["parts"], fade)
+            corr = (1.0 - beta) * rp["dc"] if beta < 1.0 else 0.0
+            rgb[m] = np.clip(rp["base"] + share[:, None] * (rp["resid"] - corr), 0, 1)
+        return rgb, rp["alpha"]
+
+    def grid_psnr_g(self, settings: list, frames: list[int]) -> list:
+        """``heldout_scores(ctx, render, frames).get("psnr_g")`` for each (fade, beta) of ``settings``,
+        with the frames outermost: the setting-free part of each render (``render_parts``) and the real
+        frame's gradient are computed once per frame instead of once per setting, and only the
+        gain-fitted PSNR that the choice reads is scored (not SSIM, detail correlation or LPIPS).
+        The same frames, steps and order give the same numbers bit for bit; 2026-11-26: the choice took
+        about 330 s of a 774 s face (9 settings x 80 frames)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ..metrics import _grad, align_shift, fit_gain, psnr
+
+        ctx = self.ctx
+        need_c1v = any(b < 1.0 for _, b in settings)
+        per = [[] for _ in settings]
+        # the settings of one frame are scored in threads: OpenCV's ECC and numpy release the GIL, and each
+        # setting's numbers do not depend on the others or on the threads (checked bit for bit, 2026-11-26)
+        pool = ThreadPoolExecutor(max_workers=min(len(settings), 9)) if (settings and fast("c7threads")) else None
+        try:
+            for i in frames:
+                view = ctx.view(i)
+                real = ctx.image(i).astype(np.float32) / 255.0
+                rp = self.render_parts(view, need_c1v)
+                sil = ctx.silhouette(view, -3.0)
+                m = sil & ~ctx.saturated((real * 255).astype(np.uint8))
+                if m.sum() < 500:
+                    continue
+                g_real = _grad(real)
+
+                def score(setting, rp=rp, real=real, m=m, g_real=g_real):
+                    fd, b = setting
+                    rgb, alpha = self.render_from(rp, fd, b)
+                    rgb = rgb * alpha[..., None] + (1.0 - alpha[..., None]) * 0.5
+                    rgb_a, _ = align_shift(rgb, real, m, 6.0, grad_real=g_real)
+                    g = fit_gain(rgb_a, real, m)
+                    return psnr(np.clip(rgb_a * g, 0, 1), real, m)
+
+                vals = list(pool.map(score, settings)) if pool is not None else [score(st) for st in settings]
+                for s, v in enumerate(vals):
+                    per[s].append(v)
+        finally:
+            if pool is not None:
+                pool.shutdown()
+        return [round(float(np.mean(v)), 4) if v else None for v in per]
 
     # ------------------------------------------------------------------ web
     def export_web(self, web: Path) -> dict:

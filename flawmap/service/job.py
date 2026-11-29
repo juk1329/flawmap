@@ -18,9 +18,15 @@ from .store import Store
 
 STAGE_KO = {
     "start": "처리 준비", "decode": "영상 읽기", "poses": "카메라 위치 찾기", "register": "기기 모델 맞추기",
-    "samples": "표면 색 모으기", "detect": "하자 찾기", "evidence": "근거 장면 고르기", "bundle": "결과 만들기",
+    "samples": "표면 색 모으기", "texture": "표면 텍스처 만들기", "detect": "하자 찾기", "evidence": "근거 장면 고르기",
+    "bundle": "결과 만들기",
     "realistic": "실물처럼 보기 만들기",
 }
+# the inspection's share of a Stray capture's processing time; the realistic view takes the rest
+# (the Galaxy of 2026-11-20: 915 s and 1,518 s). Before this the bar ran to 100 % twice. 0.55 is the
+# median of the 11 Stray inputs timed after the 2026-11-26 speed work (0.37-0.64; it was 0.42 before:
+# the realistic view gained more, its two faces now run side by side). Progress display only.
+INSPECTION_SHARE = 0.55
 
 
 def code_version() -> str:
@@ -74,8 +80,9 @@ def process(store: Store, iid: str, runner=None, public_runner=None, realistic=N
     """Run the pipeline for inspection ``iid``. ``runner(passes, device, out, progress, meta)`` for
     uploaded Stray Scanner captures defaults to ``flawmap.pipeline.run``; ``public_runner(name, out,
     face_up, progress, meta)`` for public uCO3D videos to ``flawmap.pipeline.run_uco3d`` (tests pass fakes).
-    ``realistic(run_dir, progress)`` then adds the realistic view to a Stray capture's result
-    (``flawmap.recon.service.build_realistic``; False: none). The result is done without it if it fails."""
+    ``realistic(run_dir, progress)`` then adds the realistic view to the result, of an upload or a public
+    video alike (``flawmap.recon.service.build_realistic``; False: none). The result is done without it
+    if it fails."""
     from ..pipeline import PassInput
 
     d = store.get(iid)
@@ -88,11 +95,15 @@ def process(store: Store, iid: str, runner=None, public_runner=None, realistic=N
         from ..pipeline import run_uco3d as public_runner
     passes = [] if public else [PassInput(Path(p["root"]), p["face_up"]) for p in d["passes"]]
     last = {"t": 0.0, "stage": None}
+    # one bar for the whole job: the inspection fills its first part and the realistic view the rest;
+    # each reports 0..1 of its own work
+    first = 1.0 if realistic is False else INSPECTION_SHARE
 
     def progress(stage: str, frac: float, note: str = "") -> None:
         now = time.time()
+        whole = first + (1.0 - first) * frac if stage == "realistic" else first * frac
         if stage != last["stage"] or now - last["t"] > 1.0 or frac >= 1.0:
-            store.update(iid, stage=stage, progress=round(float(frac), 3))
+            store.update(iid, stage=stage, progress=round(float(whole), 3))
             last.update(t=now, stage=stage)
 
     try:
@@ -103,13 +114,15 @@ def process(store: Store, iid: str, runner=None, public_runner=None, realistic=N
             rep = public_runner(p0["name"], Path(d["run_dir"]), face_up=p0["face_up"], progress=progress, meta=meta, **kw)
         else:
             rep = runner(passes, d["device"], Path(d["run_dir"]), progress=progress, meta=meta)
-            if realistic is None:
-                from ..recon.service import build_realistic as realistic
-            if realistic:
-                try:
-                    realistic(Path(d["run_dir"]), progress=progress)
-                except Exception as e:      # the inspection stands without the realistic view
-                    print(f"realistic view failed: {type(e).__name__}: {e}", file=sys.stderr)
+        # public videos too, since uCO3D cameras are supported (context.Uco3dContext); until 2026-11-21
+        # only uploads got it here and the gallery's public results had it added afterwards
+        if realistic is None:
+            from ..recon.service import build_realistic as realistic
+        if realistic:
+            try:
+                realistic(Path(d["run_dir"]), progress=progress)
+            except Exception as e:      # the inspection stands without the realistic view
+                print(f"realistic view failed: {type(e).__name__}: {e}", file=sys.stderr)
         summary = summarize(Path(d["run_dir"]))
         # carry the earlier inspection's title and sharing over before the result shows as done,
         # so nobody sees a finished re-shoot without them

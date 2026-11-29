@@ -50,7 +50,6 @@ import cv2
 import numpy as np
 
 from ...anchor.parametric import CHARTS
-from ...export.bundle import atlas_layout
 from ...utils.logging import get_logger
 from ..context import View
 from ..envmap import confidence, proxy_dirs, pull_push, support
@@ -136,7 +135,7 @@ class C4bPlateGSReflect(C4PlateGS):
         dev = "cuda"
         t0 = time.time()
         tex = cv2.cvtColor(cv2.imread(str(ctx.base_run / "bundle" / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        lay = atlas_layout(model)
+        lay = ctx.bundle_layout()
         sample = atlas_sampler(tex, lay, model)
         raster = PlateRaster(model)
         w_mm, l_mm, _, _, _ = self._face()
@@ -340,7 +339,7 @@ class C4bPlateGSReflect(C4PlateGS):
         S, L = r["S"].astype(np.float32), r["L"].astype(np.float32)
         (web / "s.f16").write_bytes(np.ascontiguousarray(np.dstack([S, S, S, np.ones_like(S)]), dtype="<f2").tobytes())
         (web / "env.f16").write_bytes(np.ascontiguousarray(np.dstack([L, np.ones(L.shape[:2], np.float32)]), dtype="<f2").tobytes())
-        lay = atlas_layout(self.ctx.model)
+        lay = self.ctx.bundle_layout()
         x0, y0, res = lay[self.ctx.face]
         cw, cl = self.ctx.model.chart_size(self.ctx.face)
         man["face"] = {"chart": self.ctx.face, "rect": [int(x0), int(y0), int(np.ceil(cw / res)), int(np.ceil(cl / res))], "res_mm": res,

@@ -38,6 +38,7 @@ from ..geometry.camera import Camera
 from ..geometry.mesh_io import LabeledMesh
 from ..geometry.transforms import inv_T, make_T, rot_z, se3_exp
 from ..surface.raycast import RaycastScene
+from ..utils.speed import fast
 from .align import CapturePoses
 
 T_W_ARK = make_T(np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]]))     # ARKit y-up -> z-up world
@@ -502,7 +503,10 @@ def boardless_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera],
     info["floor_z"] = z_search
     log(f"  boardless: optical axes meet at {np.round(centre, 1)} mm; floor z {z_search:.1f} mm ({info['floor_from']})")
     sv = [early[int(k)] for k in np.linspace(0, len(early) - 1, min(n_search_views, len(early))).round()]
-    cands = find_device(model, face_up, frames, cams, Tw, centre, z_search, sv, log=log)
+    # with a located plate on a known floor the search's candidates are replaced below in every case,
+    # so the search is not run (2026-11-26: ~3.5 s a preparation, nothing read its result)
+    skip = zf is not None and plate is not None and fast("skipunused")
+    cands = None if skip else find_device(model, face_up, frames, cams, Tw, centre, z_search, sv, log=log)
     if zf is not None and (plate is not None or model.spec.raw.get("template")):
         # the outline search looks within a few cm of where the cameras aimed, sized for phones;
         # the floor mosaic finds a device of any size, so its pose is tried first

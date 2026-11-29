@@ -76,13 +76,16 @@ import { $, esc, getJSON, topbar, tagHTML, when, duration, TYPE_KO, FACE_KO, MOD
 $('top').innerHTML = topbar('');
 const owner = location.pathname.split('/')[2];
 const STAGES = [['queued', '차례 기다리기'], ['decode', '영상 읽기'], ['poses', '카메라 위치 찾기'], ['register', '기기 모델 맞추기'],
-  ['samples', '표면 색 모으기'], ['detect', '하자 찾기'], ['evidence', '근거 장면 고르기'], ['bundle', '결과 만들기']];
+  ['samples', '표면 색 모으기'], ['detect', '하자 찾기'], ['evidence', '근거 장면 고르기'], ['bundle', '결과 만들기'],
+  ['realistic', '실물처럼 보기 만들기']];
 let timer = null;
 
 function renderTimeline(d) {
-  const cur = d.status === 'queued' ? 'queued' : (d.stage === 'start' ? 'decode' : d.stage);
-  const idx = Math.max(0, STAGES.findIndex(([k]) => k === cur));
-  $('timeline').innerHTML = STAGES.map(([k, t], i) => {
+  // the pipeline's own texture step shows as colour sampling
+  const stages = STAGES;
+  const cur = d.status === 'queued' ? 'queued' : (d.stage === 'start' ? 'decode' : d.stage === 'texture' ? 'samples' : d.stage);
+  const idx = Math.max(0, stages.findIndex(([k]) => k === cur));
+  $('timeline').innerHTML = stages.map(([k, t], i) => {
     const cls = i < idx ? 'done' : i === idx ? 'now' : '';
     return `<li class="${cls}"><span class="dot" aria-hidden="true"></span><span>${t}</span><span class="small">${i < idx ? '끝남' : i === idx ? '진행 중' : ''}</span></li>`;
   }).join('');
@@ -103,7 +106,8 @@ function render(d) {
     $('progressSec').hidden = false;
     const p = d.status === 'processing' ? (d.progress || 0) : 0;
     $('progressBar').style.width = `${Math.round(p * 100)}%`;
-    $('progressHead').textContent = d.status === 'queued' ? '차례를 기다리고 있습니다' : `${d.stage_ko || '처리'} 중입니다`;
+    const name = { ...Object.fromEntries(STAGES), start: '처리 준비', texture: '표면 텍스처 만들기' }[d.stage] || d.stage_ko || '처리';
+    $('progressHead').textContent = d.status === 'queued' ? '차례를 기다리고 있습니다' : `${name} 중입니다`;
     const ahead = d.jobs_ahead ? `앞에 ${d.jobs_ahead}건이 있습니다. ` : '';
     $('progressNote').textContent = `${ahead}${d.eta_s ? `남은 시간은 약 ${duration(d.eta_s)}입니다. ` : ''}이 화면을 닫아도 처리는 계속됩니다.`;
     renderTimeline(d);

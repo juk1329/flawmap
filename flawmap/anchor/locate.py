@@ -519,11 +519,12 @@ def plausible(plate: FloorPlate | None, min_iou: float = 0.85) -> bool:
 
 def locate_device(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], T_world_cam: dict[int, np.ndarray],
                   half_mm: float = 230.0, n_prompt: int = 5, height_guess: float = 6.0, size: tuple | None = None,
-                  log=print) -> Located | None:
+                  log=print, accept=None) -> Located | None:
     """The device in a pass with metric poses (ARKit) and LiDAR: floor plane, SAM 2 masks of every
     keyframe in ``frames``, and the plate fitted to the masks' footprint. ``size`` fixes the plate's
     shape (from a cleaner pass of the same device). None when SAM 2 is not available; a Located with
-    ``plate=None`` when nothing plate-like was found."""
+    ``plate=None`` when nothing plate-like was found. ``accept(plate) -> bool`` replaces ``plausible``
+    (the mesh prototype, ``shape.mesh_run``, takes any footprint of object size; 2026-11-26)."""
     from ..poses.boardless import axes_meeting_point
     from ..segment.device_masks import available, track_device
 
@@ -576,6 +577,7 @@ def locate_device(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], T
     n = int(round(2 * half_mm / res_fp))
     x0, y0 = aim[0] - half_mm, aim[1] + half_mm
     rounds, plate = [], None
+    ok = accept or plausible
     from ..segment.device_masks import object_hypotheses
 
     for how, xy in starts:
@@ -599,10 +601,10 @@ def locate_device(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], T
         share, seen = footprint(masks, cams, T_world_cam, z0 + height_guess / 2, x0, y0, res_fp, n)
         plate, fp = fit_footprint(share, seen, x0, y0, res_fp, size=size)
         rounds.append({"prompt": f"point at {how}", **(plate.info if plate is not None else {})})
-        if plausible(plate):
+        if ok(plate):
             info["start"] = how
             break
-    if not plausible(plate):
+    if not ok(plate):
         log(f"  locate: no plate-like footprint ({rounds})")
         return Located(None, {}, 0.25, z0, {**info, "rounds": rounds})
     log(f"  locate: footprint {plate.length:.1f} x {plate.width:.1f} mm, r {plate.corner_radius:.1f}, IoU {plate.iou:.3f} (point prompts)")
@@ -626,7 +628,7 @@ def locate_device(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], T
         share2, seen2 = footprint(masks2, cams, T_world_cam, z_floor + height_guess / 2, x0, y0, res_fp, n)
         plate2, fp2 = fit_footprint(share2, seen2, x0, y0, res_fp, size=size)
         rounds.append({"prompt": "box", **(plate2.info if plate2 is not None else {})})
-        if plausible(plate2) and plate2.iou >= plate.iou - 0.01:
+        if ok(plate2) and plate2.iou >= plate.iou - 0.01:
             masks, plate, fp = masks2, plate2, fp2
     # 5. top face height, then the footprint half way up the device
     top, curve = top_height(small, scams, T_world_cam, sub, z_floor, fp, x0, y0, res_fp, scale=1.0)
@@ -639,7 +641,7 @@ def locate_device(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], T
     h_mid = (top if top is not None and 1.5 < top < 15.0 else height_guess) / 2
     share, seen = footprint(masks, cams, T_world_cam, z_floor + h_mid, x0, y0, res_fp, n)
     plate3, fp3 = fit_footprint(share, seen, x0, y0, res_fp, size=size)
-    if plausible(plate3):
+    if ok(plate3):
         plate, fp = plate3, fp3
     plate.top_height = top
     plate.info.update({"top_height_mm": None if top is None else round(top, 2), "height_curve": [round(v, 3) for v in curve],

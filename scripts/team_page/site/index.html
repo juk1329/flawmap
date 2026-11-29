@@ -16,7 +16,8 @@
   --mat-b: #c6cbd1;
   --old: #6b7280;          /* 기존 */
   --fail: #b45309;         /* 안 된 방법 */
-  --final: #0e7466;        /* 최종 */
+  --final: #0e7466;        /* 최종 (and the realistic view) */
+  --mesh: #3a56c5;         /* the mesh prototype (11-26) */
   --pin: #d92d20;          /* defects, sparingly */
   --code-bg: #eef0f3;
   --font: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", system-ui, sans-serif;
@@ -25,13 +26,13 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --paper: #111316; --sheet: #181b1f; --ink: #e7e9ec; --ink-2: #a2a9b3; --line: #2b3037;
-    --mat-a: #2c3137; --mat-b: #1b1e22; --old: #a3aab4; --fail: #f2a14a; --final: #3cc6b0; --pin: #f0544a;
+    --mat-a: #2c3137; --mat-b: #1b1e22; --old: #a3aab4; --fail: #f2a14a; --final: #3cc6b0; --mesh: #8fa6ff; --pin: #f0544a;
     --code-bg: #20242a; color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
   --paper: #111316; --sheet: #181b1f; --ink: #e7e9ec; --ink-2: #a2a9b3; --line: #2b3037;
-  --mat-a: #2c3137; --mat-b: #1b1e22; --old: #a3aab4; --fail: #f2a14a; --final: #3cc6b0; --pin: #f0544a;
+  --mat-a: #2c3137; --mat-b: #1b1e22; --old: #a3aab4; --fail: #f2a14a; --final: #3cc6b0; --mesh: #8fa6ff; --pin: #f0544a;
   --code-bg: #20242a; color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -60,8 +61,11 @@ td code { white-space: nowrap; }
         background: conic-gradient(var(--ink) 0 25%, var(--sheet) 0 50%, var(--ink) 0 75%, var(--sheet) 0); }
 .lede { max-width: 760px; color: var(--ink-2); margin: 0; font-size: var(--step-1); }
 
-/* picker */
-.picker { display: flex; gap: 8px; overflow-x: auto; padding-block: 14px 10px; scrollbar-width: thin; }
+/* picker: one row of example groups (newest first), each named once */
+.picker { display: flex; gap: 14px; overflow-x: auto; padding-block: 14px 10px; scrollbar-width: thin; }
+.pick-group { display: flex; gap: 8px; flex: 0 0 auto; align-items: stretch; }
+.pick-group + .pick-group { border-left: 1px solid var(--line); padding-left: 14px; }
+.pick-g { align-self: center; color: var(--ink-2); font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
 .pick { flex: 0 0 auto; display: grid; gap: 2px; text-align: left; border: 1px solid var(--line); background: var(--sheet);
         color: var(--ink); border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer; max-width: 260px; }
 .pick:hover { border-color: var(--ink-2); }
@@ -69,21 +73,25 @@ td code { white-space: nowrap; }
 .pick-t { font-weight: 600; font-size: var(--step-0); line-height: 1.35; }
 .pick-k { color: var(--ink-2); font-size: 0.78rem; }
 
-/* the bench */
-.bench { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; touch-action: none; cursor: grab; }
-.bench:active { cursor: grabbing; }
-.mat { position: relative; border-radius: 12px; overflow: hidden; min-width: 0;
+/* the bench: three mats in a row, each with its caption under it (stacked mat, caption, mat... on a phone) */
+.bench { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: auto auto; grid-auto-flow: column;
+         column-gap: 12px; row-gap: 8px; touch-action: pan-y; }
+.mat { position: relative; border-radius: 12px; overflow: hidden; min-width: 0; cursor: grab; touch-action: none;
        background: radial-gradient(120% 95% at 50% 35%, var(--mat-a), var(--mat-b)); }
+.mat:active { cursor: grabbing; }
+.tone-old { --tone: var(--old); } .tone-fail { --tone: var(--fail); } .tone-final { --tone: var(--final); } .tone-mesh { --tone: var(--mesh); }
 .mat canvas { display: block; width: 100%; aspect-ratio: 4 / 3; max-width: 100%; }
 .mat-head { position: absolute; left: 10px; top: 10px; right: 10px; display: flex; align-items: center; gap: 8px; pointer-events: none; }
 .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--sheet); color: var(--ink); border-radius: 999px;
         padding: 3px 10px 3px 8px; font-size: var(--step-0); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
-.old .dot { background: var(--old); } .fail .dot { background: var(--fail); } .final .dot { background: var(--final); }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--tone, var(--ink-2)); }
 .state { position: absolute; left: 12px; bottom: 10px; right: 12px; color: var(--ink-2); font-size: 0.82rem; }
-.caps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
-.cap { font-size: 0.86rem; color: var(--ink-2); min-width: 0; }
+.cap { font-size: 0.86rem; color: var(--ink-2); min-width: 0; cursor: auto; }
+.cap p { margin: 0; }
+.cap .dot { display: inline-block; margin-right: 6px; vertical-align: 0.05em; }
 .cap b { color: var(--ink); font-weight: 600; }
+.variants { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.btn.small { padding: 3px 10px; font-size: 0.82rem; }
 .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .btn { border: 1px solid var(--line); background: var(--sheet); color: var(--ink); border-radius: 6px; padding: 6px 12px; font: inherit;
        font-size: var(--step-0); cursor: pointer; }
@@ -122,10 +130,16 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
 .trio h3 { margin-top: 0; font-size: var(--step-1); display: flex; align-items: center; gap: 8px; }
 .eq { background: var(--code-bg); border-radius: 8px; padding: 10px 14px; overflow-x: auto; font-size: 0.92rem; white-space: nowrap; }
 .callout { background: var(--sheet); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-block: 14px; }
+.fig { margin: 16px 0; }
+.fig img { display: block; width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--line); background: var(--mat-b); }
+.fig figcaption { font-size: 0.86rem; color: var(--ink-2); margin-top: 6px; }
+.update { border-top: 3px solid var(--mesh); padding-top: 4px; }
 .foot { margin-block: 48px 32px; color: var(--ink-2); font-size: var(--step-0); }
 
 @media (max-width: 900px) {
-  .bench, .caps { grid-template-columns: minmax(0, 1fr); }
+  .bench { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-flow: row; }
+  .cap { margin-bottom: 10px; }
+  .mat { touch-action: pan-y; }
   .notes, .trio { grid-template-columns: minmax(0, 1fr); }
   .mat canvas { aspect-ratio: 16 / 11; }
   .hint.wide { display: none; }
@@ -137,33 +151,32 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
 <main class="wrap">
   <header class="top">
     <div class="brand"><span class="mark" aria-hidden="true"></span>flawmap · 팀 공유</div>
-    <h1>촬영 영상 하나로 만든 3D, 세 가지 방법 비교</h1>
-    <p class="lede">같은 촬영본으로 만든 세 모델을 서비스의 이전 모델, 시도했다가 버린 가우시안 스플래팅, 최종 채택한 방법 순서로 놓았습니다. 아무 패널이나 끌면 세 모델이 함께 돕니다.</p>
+    <h1>촬영 영상 하나로 만든 3D 비교</h1>
+    <p class="lede">예시를 고르면 같은 녹화로 만든 모델 셋이 나란히 놓입니다. 11-26 새 물체는 판 경로, 메시 시제품, 속도 개선 전후를, 11-20 팀 예시는 서비스의 이전 모델, 시도했다가 버린 가우시안 스플래팅, 최종 방법을 비교합니다. 아무 패널이나 끌면 셋이 함께 돕니다.</p>
   </header>
 
   <nav class="picker" id="picker" aria-label="예시 촬영본"></nav>
 
-  <section aria-label="세 모델 비교">
+  <section aria-label="세 패널 비교">
     <div class="bench" id="bench">
-      <div class="mat old" id="panel-old"><canvas aria-label="기존 3D 모델"></canvas>
-        <div class="mat-head"><span class="chip"><span class="dot"></span>기존</span></div><div class="state">불러오는 중…</div></div>
-      <div class="mat fail" id="panel-fail"><canvas aria-label="가우시안 스플래팅 모델"></canvas>
-        <div class="mat-head"><span class="chip"><span class="dot"></span>안 된 방법</span></div><div class="state">불러오는 중…</div></div>
-      <div class="mat final" id="panel-final"><canvas aria-label="최종 방법의 3D 모델"></canvas>
-        <div class="mat-head"><span class="chip"><span class="dot"></span>최종</span></div><div class="state">불러오는 중…</div></div>
+      <div class="mat tone-old" id="panel-1"><canvas aria-label="첫째 모델"></canvas>
+        <div class="mat-head"><span class="chip"><span class="dot"></span><span class="chip-t">첫째</span></span></div><div class="state">불러오는 중…</div></div>
+      <div class="cap" id="cap-1"></div>
+      <div class="mat tone-fail" id="panel-2"><canvas aria-label="둘째 모델"></canvas>
+        <div class="mat-head"><span class="chip"><span class="dot"></span><span class="chip-t">둘째</span></span></div><div class="state">불러오는 중…</div></div>
+      <div class="cap" id="cap-2"></div>
+      <div class="mat tone-final" id="panel-3"><canvas aria-label="셋째 모델"></canvas>
+        <div class="mat-head"><span class="chip"><span class="dot"></span><span class="chip-t">셋째</span></span></div><div class="state">불러오는 중…</div></div>
+      <div class="cap" id="cap-3"></div>
     </div>
-    <div class="caps">
-      <p class="cap"><b>기존 (C0).</b> 검사용 텍스처를 촬영본에서 잰 판 모델에 입히고, 가짜 방 조명으로 비췄습니다. 하자를 판단하는 표면은 정확하지만 무광 판처럼 보입니다.</p>
-      <p class="cap"><b>안 된 방법: 가우시안 스플래팅 (C5a).</b> 영상 전체로 3D 가우시안 수십만 개를 학습했습니다. 찍은 방향에서는 사진 같지만, 돌리면 떠다니는 점과 번진 면이 드러납니다. 기기 주변 상자만 잘라 실었습니다.</p>
-      <p class="cap"><b>최종: C7 5라운드.</b> 같은 녹화에서 잰 방의 반사 지도로 광택을 그리고, 찍은 방향 가까이에서는 실제 프레임의 세부를 더합니다. 돌려도 튀거나 깨지지 않게 다듬었습니다.</p>
-    </div>
-    <div class="tools" role="toolbar" aria-label="보는 방향">
+    <div class="tools" role="toolbar" aria-label="보는 방향과 표시">
       <button class="btn" type="button" data-view="oblique">비스듬히</button>
       <button class="btn" type="button" data-view="top">정면에서</button>
       <button class="btn" type="button" data-view="side">옆에서</button>
       <button class="btn" type="button" data-view="flip">반대 면</button>
       <button class="btn" type="button" id="spin" aria-pressed="false">천천히 돌리기</button>
-      <span class="hint wide">끌어서 돌리고, 휠로 확대합니다.</span>
+      <button class="btn" type="button" id="marks" aria-pressed="false">하자 표시</button>
+      <span class="hint wide">끌어서 돌리고, 휠로 확대합니다. 하자 표시는 검수에서 찾은 하자 자리를 빨간 점과 윤곽으로 보여 줍니다.</span>
       <span class="hint narrow">좌우로 끌면 돌고, 위아래로 밀면 페이지가 내려갑니다. 두 손가락으로 확대합니다.</span>
     </div>
   </section>
@@ -182,12 +195,126 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
   </section>
 
   <nav class="toc read" aria-label="설명 목차">
-    <a href="#overview">한눈에</a><a href="#data">쓰는 데이터</a><a href="#pipeline">검수 파이프라인</a><a href="#why">왜 새 3D인가</a>
+    <a href="#t1126">11-26 새 물체와 처리 시간</a><a href="#overview">한눈에</a><a href="#data">쓰는 데이터</a><a href="#pipeline">검수 파이프라인</a><a href="#why">왜 새 3D인가</a>
     <a href="#gs">가우시안이 안 된 이유</a><a href="#c7">최종 방법</a><a href="#r5">튐 없애기</a><a href="#eval">어떻게 평가했나</a>
     <a href="#service">서비스에서</a><a href="#limits">일반성과 한계</a><a href="#iphone">아이폰 촬영 안내</a>
   </nav>
 
   <article class="read">
+    <section class="update" aria-labelledby="t1126">
+    <h2 id="t1126">11-26: 새 물체, 판이 아닌 물건, 처리 시간</h2>
+    <p>새로 받은 촬영본 두 묶음으로 모델링과 하자 검출이 되는지 확인했습니다. 지금 파이프라인은 기기를 둥근 판으로 가정하므로, 판이 아닌 물건에서는 어디가 먼저 깨지는지 찾았습니다. 그리고 결과를 바꾸지 않는 선에서 처리 속도를 높였습니다. 위 패널의 “11-26 새 물체” 세 예시에서 직접 돌려 볼 수 있습니다.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>녹화</th><th>무엇</th><th>길이, 프레임</th><th>결과</th></tr></thead>
+      <tbody>
+        <tr><td>ex3 <code>153d2321b1</code></td><td>갤럭시 노트20 울트라 계열, 뒷면</td><td>28.6초, 1,216</td><td>판 경로로 됨</td></tr>
+        <tr><td>ex3 <code>2b0e36c476</code></td><td>같은 휴대폰, 화면</td><td>29.3초, 1,394</td><td>판 경로로 됨</td></tr>
+        <tr><td>ex2 <code>7fffde64f6</code></td><td>펼친 닌텐도 DS Lite, 뒷면이 위</td><td>24.9초, 1,496</td><td>실패 코드 없이 틀린 결과</td></tr>
+        <tr><td>ex2 <code>15c3c201e0</code></td><td>같은 DS Lite, 화면이 위</td><td>40.6초, 2,434</td><td>실패 코드 없이 틀린 결과</td></tr>
+        <tr><td>ex2 <code>d1c649e59a</code></td><td>잘못 찍은 녹화</td><td>9.0초, 539</td><td>뺌</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>갤럭시 (ex3): 판 경로로 됨</h3>
+    <ul>
+      <li>크기를 164.1 × 75.7 × 3.3 mm로 쟀습니다. 실제(164.8 × 77.2 × 8.1 mm)보다 길이가 0.7 mm, 폭이 1.5 mm 짧고, 두께는 재지 못했습니다.</li>
+      <li>하자 후보 13곳은 모두 확신이 낮은 흠집입니다. 대부분 둥글게 휜 유리 가장자리에 있습니다. 평평한 면과 곧은 옆면을 가정하는 판 모델과 맞지 않는 곳입니다. 뒷유리의 금은 일부만 잡혔습니다(d12).</li>
+      <li>11-20에 16 cm 거리에서 찍어 실패했던 같은 기종을, 안내한 거리(19–27 cm)로 다시 찍으니 처리되었습니다.</li>
+    </ul>
+    <figure class="fig"><img src="./data/fig/ex3_base_evidence.jpg" alt="갤럭시 하자 후보 12곳의 근거 장면, 빨간 윤곽이 후보 자리" width="960" height="720">
+      <figcaption>갤럭시 하자 후보의 근거 장면. 빨간 윤곽이 후보 자리이고, 위의 글자는 번호, 면, 길이입니다.</figcaption></figure>
+
+    <h3>DS Lite (ex2): 실패 코드 없이 틀린 결과</h3>
+    <p>펼친 DS Lite는 두 판이 경첩에서 약 155°로 꺾인 V자이고, 경첩 쪽이 약 24 mm 솟아 있습니다. 평평한 두 면과 곧은 옆면, 두께 최대 약 15 mm인 판 모델로는 표현할 수 없습니다. 그런데도 처리가 오류 없이 끝나, 사용자는 결과가 틀렸다는 것을 알 수 없습니다. 판 가정은 이 순서로 깨집니다.</p>
+    <ol class="flow">
+      <li><div><b>기기 찾기는 통과합니다</b>위에서 본 발자국이 둥근 사각형에 가까워, 맞춤 IoU가 0.96–0.98로 문턱 0.85를 넘습니다.</div></li>
+      <li><div><b>자세 맞춤이 모양 차이를 카메라 궤적으로 흡수합니다</b>판 윤곽과 영상 에지를 맞추며 ARKit 궤적을 뒷면 녹화에서 최대 5.3 mm / 5.3°, 화면 쪽 녹화에서 16.9 mm / 12.6° 휩니다. 그래서 윤곽 오차는 0.6–0.7 px로 문턱 1.5 px를 넉넉히 통과합니다. 어긋남은 기록만 하고 판정에 쓰지 않는 마스크 IoU에만 드러납니다(10번째 백분위 0.81 / 0.42, 아이패드 0.97).</div></li>
+      <li><div><b>텍스처가 번집니다</b>실제 표면이 판에서 최대 10 mm쯤 떨어져, 같은 표면 점이 시점마다 최대 16 mm쯤 다른 자리에 놓입니다. 프레임마다 하는 정렬(최대 4 mm)로는 없앨 수 없습니다.</div></li>
+      <li><div><b>검출이 모양의 흔적을 하자로 봅니다</b>뒷면 하자 7곳 가운데 4곳은 경첩 구조, 1곳은 손목 끈의 인쇄입니다. 화면 쪽 5곳은 모두 경첩 띠 언저리입니다.</div></li>
+      <li><div><b>실물처럼 보기는 납작한 판입니다</b>정면에서는 그럴듯하지만, 돌리면 경첩과 V자가 없습니다.</div></li>
+    </ol>
+    <figure class="fig"><img src="./data/fig/ex2_7fff_base_evidence.jpg" alt="DS 뒷면 하자 7곳의 근거 장면, 후보마다 두 프레임" width="880" height="880">
+      <figcaption>DS 뒷면 하자 7곳의 근거 장면(후보마다 두 프레임). d2, d3, d4, d7은 경첩 구조이고, d6은 손목 끈의 ‘Nintendo’ 인쇄입니다.</figcaption></figure>
+    <div class="callout"><b>값싼 경보 (제안, 서비스에는 아직 없음).</b> 다음 가운데 하나면 “판이 아닌 물건으로 보임” 안내를 붙이거나 메시 경로로 보냅니다. 이 녹화들로 정한 후보 문턱이라 더 많은 녹화로 확인해야 합니다.
+      <ul>
+        <li>마스크 IoU의 10번째 백분위가 0.7보다 작음</li>
+        <li>LiDAR로 잰 굴곡이 면의 25% 넘게 3 mm를 넘음</li>
+        <li>자세 맞춤이 궤적을 10 mm 또는 8° 넘게 휨</li>
+      </ul></div>
+
+    <h3>메시 시제품 (명령줄 전용)</h3>
+    <p>판 대신 촬영본의 모양을 쓰는 경로를 시제품으로 만들었습니다. 서비스 경로는 그대로이고, 명령줄에서 <code>flawmap run --shape mesh</code>로만 돕니다. 위 패널의 셋째 칸이 이 결과이고, 같은 녹화의 기기 위치로 판 경로와 같은 좌표에 놓았습니다.</p>
+    <ol class="flow">
+      <li><div><b>물건 찾기</b>판처럼 SAM 2로 찾되, 둥근 사각형 판정 대신 물건 크기만 봅니다.</div></li>
+      <li><div><b>모양 만들기</b>키프레임 마스크로 복셀을 깎고(시각 껍질), LiDAR가 꿰뚫어 본 곳을 비웁니다(빈 공간 규칙). 마칭 큐브로 면을 만들고 다듬어 12만 삼각형으로 줄입니다.</div></li>
+      <li><div><b>차트 나누기</b>위를 보는 면, 아래를 보는 면, 옆 띠로 나눠 판과 같은 차트 좌표를 씁니다.</div></li>
+      <li><div><b>검사</b>색 샘플, 분해, 다시점 검출, 근거, 결과 묶음은 판 경로 그대로입니다. 실물처럼 보기는 아직 만들지 않습니다.</div></li>
+    </ol>
+    <div class="tablewrap"><table>
+      <thead><tr><th>녹화, 경로</th><th>크기 (mm)</th><th>마스크 IoU p50 / p10</th><th>굴곡 p90, 3 mm 넘는 비율</th><th>예상 번짐 p90</th><th>텍스처 선명도</th><th>하자</th></tr></thead>
+      <tbody>
+        <tr><td>뒷면, 판</td><td>139.1 × 131.9 × 10.5</td><td>0.956 / 0.802</td><td>6.6 mm, 40%</td><td>16.5 mm</td><td>8.31</td><td>7</td></tr>
+        <tr><td>뒷면, 메시 (ARKit 자세)</td><td>141.2 × 134.8 × 23.8</td><td>0.940 / 0.803</td><td>2.3 mm, 6%</td><td>5.4 mm</td><td>12.21</td><td>33</td></tr>
+        <tr><td>뒷면, 메시 (판 경로 자세)</td><td>141.7 × 135.0 × 24.5</td><td>0.930 / 0.751</td><td>2.2 mm, 4%</td><td>5.4 mm</td><td>12.53</td><td>12</td></tr>
+        <tr><td>화면 쪽, 판</td><td>145.1 × 133.9 × 12.0</td><td>0.819 / 0.419</td><td>5.7 mm, 30%</td><td>16.4 mm</td><td>7.11</td><td>5</td></tr>
+        <tr><td>화면 쪽, 메시 (ARKit 자세)</td><td>133.1 × 131.7 × 34.5</td><td>0.826 / 0.650</td><td>4.7 mm, 25%</td><td>13.3 mm</td><td>11.33</td><td>65</td></tr>
+        <tr><td>화면 쪽, 메시 (판 경로 자세)</td><td>137.9 × 135.2 × 33.6</td><td>0.814 / 0.629</td><td>8.1 mm, 35%</td><td>22.5 mm</td><td>13.60</td><td>20</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted">굴곡은 LiDAR 표면과 모델 표면의 차이에서 가장 잘 맞는 평면을 뺀 것입니다(판 물체인 아이패드는 2.1 mm, 3%). 예상 번짐은 굴곡에 시선각을 곱해 시점마다 어긋나는 거리입니다. 텍스처 선명도는 검사용 텍스처의 기울기 평균(회색 단계/mm)이고, 클수록 또렷합니다.</p>
+    <ul>
+      <li><b>뒷면은 좋아졌습니다.</b> 크기가 실제(펼친 DS 약 145 × 133 mm, 경첩 쪽 약 24 mm)에 맞고, 굴곡이 판 물체인 아이패드 수준이 됐습니다. 텍스처가 47–51% 또렷해져 뒷면 라벨 글자가 읽힙니다.</li>
+      <li><b>남은 문제는 카메라 흔들림입니다.</b> ARKit 자세 그대로면 시점 사이가 몇 mm 어긋나 후보가 33곳으로 늘고 경첩 띠에 몰립니다. 판 경로가 고친 자세를 쓰면 12곳입니다.</li>
+      <li><b>화면 쪽은 아직 안 됩니다.</b> 유리 화면에서 LiDAR가 흔들리고, 위를 보는 V자 골은 실루엣으로 깎이지 않아 높이가 34 mm로 나옵니다. 판 경로가 고친 자세는 이 녹화에서 모양 차이를 흡수하느라 휘어 있어, 그 자세로 만든 메시가 오히려 나쁩니다.</li>
+      <li><b>서비스에 넣기 전에 남은 일:</b> 메시 윤곽으로 카메라 흔들림 고치기, 유리와 광택 면에서 깊이를 덜 믿는 모양 다듬기, 면과 띠 경계·반사에서 나오는 후보 억제, 실물처럼 보기의 메시 일반화. 접이식 물건에는 경첩을 공유하는 두 판 모델도 다른 길입니다.</li>
+    </ul>
+    <figure class="fig"><img src="./data/fig/shape2_ex2_7fff.jpg" alt="DS 뒷면 검사용 텍스처 네 장, 판 경로와 메시 세 가지" width="2148" height="560">
+      <figcaption>DS 뒷면의 검사용 텍스처와 하자 후보. 왼쪽부터 판 경로, 메시 1차(판 경로 자세), 메시 2차(ARKit 자세), 메시 2차(판 경로 자세). 1차는 손목 끈이 메시에 붙고 차트가 돌아갔습니다.</figcaption></figure>
+    <figure class="fig"><img src="./data/fig/shape2_ex2_15c3.jpg" alt="DS 화면 쪽 검사용 텍스처 네 장, 판 경로와 메시 세 가지" width="2066" height="560">
+      <figcaption>DS 화면 쪽의 같은 그림. 메시 1차는 화면 자리가 깎여 구멍이 났고, 2차는 구멍이 사라졌지만 판 경로 자세로는 위 덮개가 깎였습니다.</figcaption></figure>
+
+    <h3>처리 시간: 실제로 몇 분 걸리나</h3>
+    <p>생각하던 “5–6분”은 공개 영상 데모(6분)에서 온 값으로 보입니다. 실제 녹화는 개선 전에 한 면 17–30분, 두 면 34–51분 걸렸습니다. 결과가 비트까지 같거나 같은 코드를 두 번 돌린 차이 안에 드는 개선만 넣어, 12개 입력의 합이 309.6분에서 145.7분으로 2.1배 줄었습니다. 이제 실제 녹화는 10–19분입니다. 모두 같은 서버에서 잰 시간이고, 함께 돌던 다른 작업에 따라 조금씩 달라집니다.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>입력</th><th>프레임</th><th>개선 전 (분)</th><th>개선 뒤 (분)</th><th>빨라진 배수</th></tr></thead>
+      <tbody>
+        <tr><td>DS 화면 쪽 (ex2)</td><td>2,434</td><td>30.2</td><td>13.4</td><td>2.25</td></tr>
+        <tr><td>DS 뒷면 (ex2)</td><td>1,496</td><td>25.0</td><td>11.1</td><td>2.25</td></tr>
+        <tr><td>DS 두 면 (ex2)</td><td>2,434 + 1,496</td><td>50.9</td><td>19.2</td><td>2.65</td></tr>
+        <tr><td>갤럭시 두 면 (ex3)</td><td>1,216 + 1,394</td><td>33.9</td><td>15.0</td><td>2.27</td></tr>
+        <tr><td>갤럭시 두 면 (11-20 촬영)</td><td>1,711 + 1,642</td><td>41.5</td><td>16.5</td><td>2.51</td></tr>
+        <tr><td>아이패드 뒷면, 거치대 (509e)</td><td>1,249</td><td>29.1</td><td>16.0</td><td>1.81</td></tr>
+        <tr><td>아이패드 뒷면, 기댐 (6c41)</td><td>640</td><td>17.4</td><td>10.5</td><td>1.65</td></tr>
+        <tr><td>아이패드 뒷면, 눕힘 (cc53)</td><td>913</td><td>19.1</td><td>11.2</td><td>1.70</td></tr>
+        <tr><td>아이패드 두 면 (갤러리)</td><td>1,019 + 1,271</td><td>38.5</td><td>18.3</td><td>2.10</td></tr>
+        <tr><td>가상 아이폰 12 두 면</td><td>166 + 166</td><td>12.9</td><td>7.2</td><td>1.79</td></tr>
+        <tr><td>가상 아이폰 12 찍힘</td><td>50</td><td>4.9</td><td>3.4</td><td>1.44</td></tr>
+        <tr><td>공개 영상 휴대폰 (uCO3D 2712)</td><td>200</td><td>6.1</td><td>3.7</td><td>1.63</td></tr>
+        <tr><td><b>합</b></td><td></td><td><b>309.6</b></td><td><b>145.7</b></td><td><b>2.12</b></td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li><b>검사에서 바꾼 것:</b> 윤곽 광선 추적은 맞았는지만 계산합니다. 결과를 쓰지 않는 계산과, 윗면을 못 잰 면의 크기 맞춤 준비를 건너뜁니다. 분해 2회차는 1회차의 정렬을 다시 쓰고, 근거 프레임은 한 번만 디코딩합니다.</li>
+      <li><b>실물처럼 보기에서 바꾼 것:</b> 설정 9개를 고를 때 설정과 무관한 계산을 프레임마다 한 번만 하고, 고르는 데 쓰는 지표만 계산합니다(가장 큰 절약, 4,815초 → 1,093초). 면 샘플의 광선 추적 결과를 가림 검사에 다시 쓰고, 메모리가 40 GB 넘게 남으면 두 면을 동시에 만듭니다.</li>
+      <li>바꾼 곳마다 옛 경로를 시험용 스위치(<code>FLAWMAP_SLOW</code>)로 남겼습니다.</li>
+    </ul>
+
+    <h3>결과가 같은지 어떻게 확인했나</h3>
+    <ul>
+      <li><b>검사 결과:</b> 12개 입력 모두 하자 목록, 카메라 자세, 텍스처 파일까지 비트까지 같습니다.</li>
+      <li><b>실물처럼 보기:</b> C1 학습이 GPU에서 비결정적이라, 같은 코드를 두 번 돌려도 파일이 조금 다릅니다(시점 그림 PSNR 중앙값 49–52 dB). 개선 전후의 차이도 같은 수준이고, 면마다 고른 설정은 모두 같습니다. 같은 C1을 고정하고 옛 코드와 새 코드로 만들면 작업 파일 197개가 모두 같은 바이트입니다.</li>
+      <li><b>직접 보기:</b> 위 패널의 “갤럭시, 두 면 (ex3)”에서 가운데(개선 전)와 오른쪽(개선 뒤)을 함께 돌려 보면 됩니다.</li>
+    </ul>
+    <figure class="fig"><img src="./data/fig/noise_views_ex2_7fff.jpg" alt="DS 뒷면 실물처럼 보기의 시점 그림 세 장과 그 차이" width="1800" height="1424">
+      <figcaption>DS 뒷면 실물처럼 보기의 시점 그림 세 장. 왼쪽부터 개선 전, 개선 뒤, 그 차이 ×8, 같은 코드를 두 번 돌린 차이 ×8. 차이는 대부분 화면에 나오지 않는 투명 화소에 있습니다(손실 WebP가 투명 블록을 채우는 방식 때문).</figcaption></figure>
+
+    <h3>제안만 한 것 (결과가 바뀌어 넣지 않음)</h3>
+    <ul>
+      <li><b>C1 학습을 결정적으로:</b> 속도가 아니라 같은 입력에서 같은 결과를 내기 위해서입니다. DS 뒷면은 같은 코드로 두 번 돌렸을 때 고른 설정이 한 번 바뀌었습니다.</li>
+      <li><b>더 빠르게:</b> 설정 후보 줄이기(9 → 4–6개), 작은 SAM 2(EfficientTAM, EdgeTAM), 키프레임 줄이기(140 → 100), 최종 자세 맞춤을 크기 맞춤 결과에서 시작하기. 모두 결과가 바뀌므로 재서 비교한 뒤에 정합니다.</li>
+    </ul>
+    </section>
+
     <h2 id="overview">한눈에</h2>
     <p>flawmap은 중고 휴대폰이나 태블릿의 둘레를 휴대폰으로 한 바퀴 찍은 영상 하나로 하자(흠집, 찍힘, 깨짐)를 찾고, 그 자리를 3D 모델 위에 짚어 주는 검수 서비스입니다. 도면이나 CAD 없이 <b>촬영본만으로</b> 기기 모양과 크기를 재고, 영상의 모든 프레임을 그 모양 위에 모읍니다.</p>
     <p>결과 화면의 3D는 두 겹입니다.</p>
@@ -195,7 +322,7 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
       <li><b>검사용 표면:</b> 반사를 걷어 낸 표면 색입니다. 하자는 여기서 판단합니다.</li>
       <li><b>실물처럼 보기:</b> 이번에 새로 만든 겹입니다. 기기를 돌려 볼 때 실제처럼 광택과 반사가 따라 움직입니다. 하자를 고르면 검사용 표면으로 돌아갑니다.</li>
     </ul>
-    <p>이 페이지의 세 모델은 모두 같은 녹화, 같은 카메라 위치, 같은 기기 좌표에서 나왔습니다. 그래서 한 카메라로 함께 돌릴 수 있습니다.</p>
+    <p>이 페이지의 세 모델은 모두 같은 녹화, 같은 카메라 위치, 같은 기기 좌표에서 나왔습니다. 그래서 한 카메라로 함께 돌릴 수 있습니다. 메시 시제품은 같은 녹화에서 잰 기기 위치로 판 경로의 좌표에 옮겼습니다.</p>
 
     <h2 id="data">우리가 쓰는 데이터</h2>
     <p>촬영은 iPhone·iPad의 <b>Stray Scanner</b> 앱으로 합니다. 이 앱은 영상과 함께 ARKit가 계산한 카메라 위치, LiDAR 깊이를 프레임마다 저장합니다. 녹화 하나가 폴더 하나입니다.</p>
@@ -224,7 +351,7 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
       <li><div><b>하자 찾기</b>여러 시점에서 같은 자리에 남는 선·점·찍힘을 찾고, 로고·인쇄·부품처럼 원래 있는 것은 따로 둡니다.</div></li>
       <li><div><b>근거 장면</b>하자마다 영상 전체에서 가장 선명하게 본 실제 프레임과 0.05 mm 확대 패치를 붙입니다.</div></li>
       <li><div><b>결과 묶음</b>3D 모델, 텍스처, 하자 목록, 360° 실제 장면을 뷰어용으로 씁니다.</div></li>
-      <li><div><b>실물처럼 보기 만들기 (새로 추가)</b>녹화(면)마다 아래의 최종 방법으로 보기용 겹을 만듭니다. 실제 녹화는 면 하나에 7–13분, 몇 초짜리 짧은 녹화는 2–4분 걸립니다.</div></li>
+      <li><div><b>실물처럼 보기 만들기 (새로 추가)</b>녹화(면)마다 아래의 최종 방법으로 보기용 겹을 만듭니다. 11-26 속도 개선 뒤 실제 녹화는 면 하나에 약 5–8분(두 면은 동시에), 몇 초짜리 짧은 녹화는 2–3분 걸립니다.</div></li>
     </ol>
 
     <h2 id="why">왜 새 3D를 만들었나</h2>
@@ -315,6 +442,7 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
     <p>특정 촬영본에 맞춘 코드가 있는지 점검했습니다. 녹화별 분기는 없고, 값은 대부분 각도나 기기 크기에 비례하는 값입니다. 일반화가 덜 됐던 네 곳(경계 섞기 폭, 짧은 녹화, 공개 영상, 공개 영상의 판 모델)은 고쳤습니다. 가진 촬영본은 모두 같은 경로로 만들어졌습니다.</p>
     <ul>
       <li><b>시험한 범위:</b> 실제 아이패드 프로 13"(눕힘, 거치대, 기댐, 두 면), 가상 아이폰 12(1–5.5초), 공개 영상의 휴대폰 2종(LiDAR 없음).</li>
+      <li><b>11-26 새 물체:</b> 실제 갤럭시(두 면)는 판 경로로 됩니다. 판이 아닌 물건(펼친 DS Lite)은 실패 코드 없이 틀린 결과가 나옵니다. 메시 시제품은 명령줄에서만 돌고 서비스에는 아직 없습니다.</li>
       <li><b>아직 모르는 것:</b> 실제 아이폰 촬영본(특히 유리 뒷면), 30초가 넘는 긴 녹화, 다른 크기의 아이패드, 어두운 방, 케이스를 씌운 기기. LiDAR 없는 경우는 공개 영상으로만 확인했습니다(Stray Scanner는 LiDAR가 있어야 돌아감).</li>
       <li><b>알려진 약점:</b> 거울 같은 유리(화면, 유리 뒷면)를 정면 가까이에서 보면 밝은 조명 반사가 여러 장 겹쳐 빗살처럼 보일 수 있습니다. 6초보다 짧은 녹화는 설정을 고르지 못하고 기본값을 씁니다.</li>
     </ul>
@@ -353,7 +481,7 @@ th { color: var(--ink-2); font-weight: 600; white-space: nowrap; }
     <h3>왜 필요한가</h3>
     <p>지금 파이프라인은 실제 아이패드, 가상 아이폰, 공개 영상에서만 확인했습니다. 아이폰은 아이패드보다 훨씬 작고(폭 약 72 mm), 광택 유리 뒷면은 거울처럼 방을 비춥니다. 이 녹화로 기기 찾기·크기 재기·하자 찾기·실물처럼 보기가 그대로 되는지, 60–90초의 긴 녹화도 처리되는지 확인하고, 결과를 이 페이지에 같은 방식으로 더합니다.</p>
 
-    <p class="foot">자료: 팀 촬영 아이패드 녹화 5개, 가상 아이폰 12 렌더, uCO3D 공개 영상(CC BY 4.0). 3D 표시는 three.js(MIT)를 씁니다. 최종 방법은 서비스와 같은 셰이더로 그리고, 가우시안은 이 페이지에 넣은 작은 렌더러(3DGS의 타원 투영, 뒤에서 앞으로 정렬)로 그립니다. 숫자는 2026-11-19–20 실행 기록에서 옮겼습니다.</p>
+    <p class="foot">자료: 팀 촬영 아이패드 녹화 5개, 11-26 새 촬영본(갤럭시, 닌텐도 DS Lite), 가상 아이폰 12 렌더, uCO3D 공개 영상(CC BY 4.0). 3D 표시는 three.js(MIT)를 씁니다. 최종 방법은 서비스와 같은 셰이더로 그리고, 가우시안은 이 페이지에 넣은 작은 렌더러(3DGS의 타원 투영, 뒤에서 앞으로 정렬)로 그립니다. 숫자는 2026-11-19–20 실행 기록과 11-26 측정(새 물체, 메시 시제품, 처리 시간)에서 옮겼습니다.</p>
   </article>
 </main>
 <script type="module" src="./js/app.js"></script>

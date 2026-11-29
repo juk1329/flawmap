@@ -107,3 +107,31 @@ def test_coverage_counts_unseen_charts_and_weights_by_area(iphone12):
     assert cov["by_chart"]["screen"] == {"seen": 0.0, "area_mm2": pytest.approx(area["screen"], abs=0.1), "captured": False}
     assert cov["by_chart"]["back"]["seen"] == 1.0
     assert cov["by_part"]["screen"] < 0.05
+
+
+def test_framing_advice_only_when_the_device_was_mostly_cut_off():
+    """A pass filmed so close that most keyframes miss half of the outline gets retake advice; one that
+    saw the device whole does not (2026-11-20)."""
+    from types import SimpleNamespace
+
+    from flawmap.geometry.camera import Camera
+    from flawmap.pipeline import framing_advice
+
+    model = SimpleNamespace(spec=SimpleNamespace(length=166.8, width=76.6))
+    cam = Camera(np.array([[1400.0, 0, 960], [0, 1400.0, 720], [0, 0, 1]]), 1920, 1440)
+
+    def looking_down(dist_mm, shift_mm=0.0):
+        T = np.eye(4)                       # camera -> device: above the device, looking down (OpenCV axes)
+        T[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        T[:3, 3] = [shift_mm, 0.0, dist_mm]
+        return T
+
+    def pass_of(Ts, face):
+        return SimpleNamespace(frames={i: None for i in range(len(Ts))}, cams={i: cam for i in range(len(Ts))},
+                               T_cad_cam=dict(enumerate(Ts)), face_up=face, report={})
+
+    far = pass_of([looking_down(350.0)] * 10, "back")                        # the whole outline in view
+    near = pass_of([looking_down(160.0, 60.0)] * 6 + [looking_down(350.0)] * 4, "screen")
+    advice = framing_advice([far, near], model)
+    assert far.report["framing"]["whole"] == 1.0 and near.report["framing"]["less_than_half"] == 0.6
+    assert len(advice) == 1 and advice[0].startswith("화면이 위로 온 촬영")

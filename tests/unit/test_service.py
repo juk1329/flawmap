@@ -271,6 +271,63 @@ def test_realistic_view_is_shared_only_when_allowed(client, stray_zip):
     assert '"realistic": true' in c.get(f"/r/{share}").text
 
 
+def test_one_progress_bar_for_the_inspection_and_the_realistic_view(tmp_path):
+    """The inspection fills the first part of the bar and the realistic view the rest. Before, the
+    realistic view started the bar again from 0 and the requester page showed step one as current."""
+    from flawmap.service.job import INSPECTION_SHARE, process
+
+    store = Store(tmp_path / "service")
+    d = store.create(device="iphone-12")
+    root = store.dir(d["id"]) / "upload" / "back"
+    root.mkdir(parents=True)
+    store.update(d["id"], status="processing", passes=[{"face_up": "back", "root": str(root)}], n_passes=1)
+    seen = []          # (stage, progress) of every progress update while processing
+    store_update = store.update
+
+    def update(iid, **kw):
+        store_update(iid, **kw)
+        if "progress" in kw and "status" not in kw:
+            seen.append((kw.get("stage"), kw["progress"]))
+
+    store.update = update
+
+    def realistic(run_dir, progress=None):
+        progress("realistic", 0.0)
+        progress("realistic", 1.0)
+
+    process(store, d["id"], runner=fake_runner, realistic=realistic)
+    inspection = [p for s, p in seen if s != "realistic"]
+    assert len(inspection) == 4 and max(inspection) <= INSPECTION_SHARE + 1e-9
+    assert [p for s, p in seen if s == "realistic"] == [INSPECTION_SHARE, 1.0]
+    assert store.get(d["id"])["status"] == "done"
+    # without the realistic view (none asked) the inspection has the whole bar
+    d2 = store.create(device="iphone-12")
+    store.update(d2["id"], status="processing", passes=[{"face_up": "back", "root": str(root)}], n_passes=1)
+    seen.clear()
+    process(store, d2["id"], runner=fake_runner, realistic=False)
+    assert [p for s, p in seen if s == "decode"] == [0.5]
+
+
+def test_public_video_gets_the_realistic_view_too(tmp_path):
+    """Public uCO3D videos get the realistic view like uploads (the gallery's public results had it
+    added afterwards, a new request had none)."""
+    from flawmap.service.job import INSPECTION_SHARE, process
+
+    store = Store(tmp_path / "service")
+    d = store.create(device="template", source="public")
+    store.update(d["id"], status="processing", n_passes=1,
+                 passes=[{"kind": "uco3d", "name": "2712-37354-8763", "face_up": "screen", "data_root": str(tmp_path)}])
+    built = []
+
+    def realistic(run_dir, progress=None):
+        built.append(run_dir)
+        progress("realistic", 0.0)
+        assert store.get(d["id"])["progress"] == INSPECTION_SHARE
+
+    process(store, d["id"], public_runner=fake_public_runner, realistic=realistic)
+    assert len(built) == 1 and store.get(d["id"])["status"] == "done"
+
+
 def test_realistic_file_check_resolves_the_path(tmp_path):
     from flawmap.server.app import _realistic_file
 

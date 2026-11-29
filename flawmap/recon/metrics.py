@@ -67,9 +67,11 @@ def _grad(img: np.ndarray) -> np.ndarray:
     return np.sqrt(gx * gx + gy * gy)
 
 
-def align_shift(render: np.ndarray, real: np.ndarray, mask: np.ndarray, max_shift_px: float = 6.0) -> tuple[np.ndarray, tuple[float, float]]:
-    """Shift ``render`` (a 2D translation, ECC on gradient magnitude) to match ``real`` inside ``mask``."""
-    a, b = _grad(real), _grad(render)
+def align_shift(render: np.ndarray, real: np.ndarray, mask: np.ndarray, max_shift_px: float = 6.0,
+                grad_real: np.ndarray | None = None) -> tuple[np.ndarray, tuple[float, float]]:
+    """Shift ``render`` (a 2D translation, ECC on gradient magnitude) to match ``real`` inside ``mask``.
+    ``grad_real``: ``_grad(real)`` when the caller has it already (the same frame scored many times)."""
+    a, b = (_grad(real) if grad_real is None else grad_real), _grad(render)
     W = np.eye(2, 3, dtype=np.float32)
     try:
         _, W = cv2.findTransformECC(a, b, W, cv2.MOTION_TRANSLATION,
@@ -214,6 +216,28 @@ def stress_scores(ctx, render_fn, views, colour_range, save_dir=None, video_path
     if video_path is not None and frames_turn:
         write_video(video_path, frames_turn, fps=30)
     return agg
+
+
+def turn_jump_only(ctx, render_fn, views) -> float:
+    """``stress_scores(ctx, render_fn, views, ...)["flicker"]["jump"]`` for turntable views alone (0.0
+    without steps), computing only what the jump reads: the render and the silhouette of each view and
+    the mean change over the pixels two neighbouring views share. The float, hole and blow-up checks
+    and their two extra silhouettes per view are left out (2026-11-26; C7's choice reads the jump only).
+    The same numbers in the same order, so the same jump."""
+    prev = None
+    flick, flick_az = [], []
+    for v in views:
+        rgb, _ = render_fn(v)
+        sil = ctx.silhouette(v, 0.0)
+        if prev is not None:
+            m = sil & prev[1]
+            if m.sum() > 200:
+                flick.append(float(np.abs(rgb - prev[0])[m].mean()))
+                flick_az.append(prev[2])
+        prev = (rgb, sil, _azimuth(v.name))
+    if not flick:
+        return 0.0
+    return float(turn_jumps(flick, flick_az).get("jump", 0.0))
 
 
 def turn_jumps(steps, az) -> dict:

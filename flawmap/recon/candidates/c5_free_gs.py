@@ -79,8 +79,6 @@ class _FreeGS(Candidate):
         """Points on the fitted plate's surface (all charts) with the inspection texture's colours: an
         initialisation only (the splats stay free to move)."""
         import cv2
-
-        from ...export.bundle import atlas_layout
         from ..render import atlas_sampler
 
         m = self.ctx.model
@@ -97,7 +95,7 @@ class _FreeGS(Candidate):
         ch, uv = m.surface_coords(fi, b[:, 1:])
         R = int(np.ceil(n / 4096))
         pad = R * 4096 - n
-        C = atlas_sampler(tex, atlas_layout(m), m)(np.concatenate([ch, np.full(pad, ch[0])]).reshape(R, 4096),
+        C = atlas_sampler(tex, self.ctx.bundle_layout(), m)(np.concatenate([ch, np.full(pad, ch[0])]).reshape(R, 4096),
                                                    np.concatenate([uv, np.repeat(uv[:1], pad, 0)]).reshape(R, 4096, 2)).reshape(-1, 3)[:n]
         return (P * 1e-3).astype(np.float32), C.astype(np.float32)
 

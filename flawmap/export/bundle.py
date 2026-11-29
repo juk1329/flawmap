@@ -16,6 +16,7 @@ so no face ever spans two atlas regions. glTF UV (0, 0) is the top-left of the i
 """
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -29,22 +30,39 @@ ATLAS_W, ATLAS_H = 4096, 2048
 ATLAS = {"screen": (0, 0, 0.1), "back": (760, 0, 0.1), "frame": (0, 1520, 0.12)}   # x0, y0, mm per px (phones)
 
 
-def atlas_layout(model: DeviceModel) -> dict[str, tuple[int, int, float]]:
+def atlas_layout(model: DeviceModel, legacy: bool = False) -> dict[str, tuple[int, int, float]]:
     """Where each chart sits in the 4096 x 2048 atlas: (x0, y0, mm per pixel). Screen and back side
-    by side on top, the frame band below. Phones get the fixed layout above (0.1 / 0.12 mm per px);
-    a larger device gets coarser pixels so it still fits (a 13-inch tablet: 0.15 mm on the faces;
-    the fixed layout overflowed the atlas, 2026-11-17)."""
+    by side on top, the frame band below, 45 px apart sideways and 53 px above the band. Phones up to
+    the iPhone 12's size (71.5 x 146.7 mm) get the fixed layout above (0.1 / 0.12 mm per px); a larger
+    device gets the same gaps after its own charts, and coarser pixels when it would not fit otherwise
+    (a 13-inch tablet: 0.15 mm on the faces; the fixed layout overflowed the atlas, 2026-11-17).
+    Before 2026-11-20 every phone took the fixed layout: a 166.8 x 76.6 mm Galaxy had the frame band
+    over the last 15 mm of both faces and the screen chart 6 px into the back's. ``legacy``: that
+    earlier rule, for reading a bundle written before (``layout_of_bundle``)."""
     fw, fh = model.chart_size("screen")
     bw, bh = model.chart_size("frame")
     r_band = max(0.12, bw / (ATLAS_W - 8))
     band_px = int(np.ceil(bh / r_band))
     r_face = max(0.1, 2 * fw / (ATLAS_W - 45), fh / (ATLAS_H - 53 - band_px - 8))
     r_face = float(np.ceil(r_face / 0.01 - 1e-9) * 0.01)
-    if r_face <= 0.1 + 1e-9 and r_band <= 0.12 + 1e-9:
-        return dict(ATLAS)
     w_px, h_px = int(np.ceil(fw / r_face)), int(np.ceil(fh / r_face))
+    fixed_fits = legacy or (fw / 0.1 + 44 <= ATLAS["back"][0] and fh / 0.1 + 52 <= ATLAS["frame"][1])   # the iPhone 12 leaves 44.8 / 52.9 px
+    if r_face <= 0.1 + 1e-9 and r_band <= 0.12 + 1e-9 and fixed_fits:
+        return dict(ATLAS)
     return {"screen": (0, 0, r_face), "back": (w_px + 45, 0, r_face), "frame": (0, h_px + 53, float(r_band))}
 UNSEEN_RGB = (150, 150, 150)
+
+
+def layout_of_bundle(bundle: Path | str, model: DeviceModel) -> dict[str, tuple[int, int, float]]:
+    """The layout a bundle's atlas was written with: ``defects.json`` stores it since 2026-11-20
+    (``atlas.charts``); an older bundle used the earlier rule (``atlas_layout(legacy=True)``)."""
+    try:
+        atl = json.loads((Path(bundle) / "defects.json").read_text()).get("atlas") or {}
+    except (FileNotFoundError, ValueError):
+        atl = {}
+    if atl.get("charts"):
+        return {k: (int(v[0]), int(v[1]), float(v[2])) for k, v in atl["charts"].items()}
+    return atlas_layout(model, legacy=True)
 
 
 def atlas_uv(model: DeviceModel) -> np.ndarray:

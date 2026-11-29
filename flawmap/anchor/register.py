@@ -95,8 +95,7 @@ def silhouette_points(scene_cad: RaycastScene, cam: Camera, T_cad_cam: np.ndarra
     surface point up to a few pixels inside the contour (that bias gave 0.19 mm / 0.07 deg pose
     errors on the synthetic captures)."""
     c = cam.scaled(scale)
-    h = scene_cad.cast(c, T_cad_cam, step=1)
-    m = h.hit.astype(np.uint8)
+    m = scene_cad.cast_hit(c, T_cad_cam, step=1).astype(np.uint8)
     if m.sum() < 50:
         return np.zeros((0, 3)), np.zeros((0, 2))
     border = m & (1 - cv2.erode(m, np.ones((3, 3), np.uint8)))
@@ -197,6 +196,7 @@ def register_device(model: DeviceModel, frames: dict[int, np.ndarray], cams: dic
     rng = np.random.default_rng(0)
     for rnd, S in enumerate(searches):
         data, mdata = [], []
+        unmatched = 0           # views whose outline met no image edge within S px (blur, glare, a low-contrast floor)
         wm = mask_weight_for(S, mask_weight) if fields else 0.0
         for i in views:
             T_cad_cam = inv_T(T) @ T_world_cam[i]
@@ -211,7 +211,13 @@ def register_device(model: DeviceModel, frames: dict[int, np.ndarray], cams: dic
             p, z = _project(cams[i], T_cam_world, Xw)
             tgt, strength = match_edges(*grads[i], p, n2, S)
             ok = np.isfinite(tgt[:, 0])
-            data.append((i, X[ok], n2[ok], tgt[ok], T_cam_world))
+            # such a view adds nothing to the fit, and its empty residual would make its per-view median
+            # NaN, and with it the pass's median (a 28 s phone recording, 2026-11-20, was rejected with a
+            # well-fitted pose); its mask term still counts
+            if ok.any():
+                data.append((i, X[ok], n2[ok], tgt[ok], T_cam_world))
+            else:
+                unmatched += 1
             if wm > 0 and i in fields:
                 _, inb = fields[i](p)
                 Xm = X[inb]
@@ -249,7 +255,8 @@ def register_device(model: DeviceModel, frames: dict[int, np.ndarray], cams: dic
         w, v = sol.x[:3], sol.x[3:]
         T = se3_exp(np.concatenate([w, v - np.cross(w, c)])) @ T
         r1 = residuals(np.zeros(6), with_mask=False)
-        info = {"round": rnd, "search_px": S, "n_points": int(len(r0)), "median_abs_px_before": float(np.median(np.abs(r0))),
+        info = {"round": rnd, "search_px": S, "n_points": int(len(r0)), "views": len(data), "views_unmatched": unmatched,
+                "median_abs_px_before": float(np.median(np.abs(r0))),
                 "median_abs_px_after": float(np.median(np.abs(r1))), "step_rot_deg": float(np.degrees(np.linalg.norm(w))),
                 "step_mm": float(np.linalg.norm(v))}
         if mdata:
@@ -258,7 +265,8 @@ def register_device(model: DeviceModel, frames: dict[int, np.ndarray], cams: dic
         reg.rounds.append(info)
         log(f"  register round {rnd}: {info['n_points']} edge points, |r| median {info['median_abs_px_before']:.2f} -> "
             f"{info['median_abs_px_after']:.2f} px, step {info['step_mm']:.3f} mm / {info['step_rot_deg']:.3f} deg"
-            + (f"; mask {info['mask_median_abs_px']} px (w {info['mask_weight']})" if "mask_weight" in info else ""))
+            + (f"; mask {info['mask_median_abs_px']} px (w {info['mask_weight']})" if "mask_weight" in info else "")
+            + (f"; {unmatched} views without an edge match" if unmatched else ""))
     # per-view quality with the final pose; the signed residuals (r > 0: the image edge lies inside
     # the model's silhouette, i.e. material is missing there) are kept for the outline channel
     for i, X, n2, tgt, Tcw in data:

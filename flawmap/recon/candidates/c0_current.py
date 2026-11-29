@@ -9,8 +9,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
-from ...export.bundle import atlas_layout
 from ..render import PlateRaster, atlas_sampler
 from .base import Candidate
 
@@ -31,7 +29,7 @@ class C0Current(Candidate):
 
     def load(self) -> None:
         tex = cv2.cvtColor(cv2.imread(str(self.art / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        self.sample = atlas_sampler(tex, atlas_layout(self.ctx.model), self.ctx.model)
+        self.sample = atlas_sampler(tex, self.ctx.bundle_layout(), self.ctx.model)
         self.raster = PlateRaster(self.ctx.model)
 
     def render(self, view):

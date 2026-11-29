@@ -24,6 +24,24 @@ from ..geometry.transforms import apply_T
 _MAX_RAYS_PER_CALL = 8_000_000
 
 
+def unit_rays(cam: Camera, step: int = 1) -> tuple[np.ndarray, tuple[int, int], np.ndarray]:
+    """Unit ray directions in the camera frame of every ``step``-th pixel, row by row, the grid shape and
+    the length of the unnormalised rays ``ray_dirs_cam`` (z = 1).
+
+    The same numbers as ``ray_dirs_cam(pixel_grid)`` divided by ``np.linalg.norm`` bit for bit
+    (``tests/unit/test_speed_exact.py``), built from one row and one column of pixel coordinates
+    instead of the whole grid: 5 ms instead of 33 ms for a 960x720 cast (2026-11-26). The norm adds the
+    squares in numpy's order for a row of three, ((x^2 + y^2) + 1)."""
+    x = (np.arange(0, cam.width, step, dtype=float) - cam.cx) / cam.fx
+    y = (np.arange(0, cam.height, step, dtype=float) - cam.cy) / cam.fy
+    nrm = np.sqrt(((x * x)[None, :] + (y * y)[:, None]) + 1.0)
+    d = np.empty(nrm.shape + (3,))
+    d[..., 0] = x[None, :] / nrm
+    d[..., 1] = y[:, None] / nrm
+    d[..., 2] = 1.0 / nrm
+    return d.reshape(-1, 3), nrm.shape, nrm.ravel()
+
+
 @dataclass
 class RayHits:
     """Dense per-pixel results on a (rows, cols) grid of sampled pixels.
@@ -99,10 +117,8 @@ class RaycastScene:
     def cast(self, cam: Camera, T_world_cam: np.ndarray, step: int = 1) -> RayHits:
         """Cast every ``step``-th pixel of ``cam`` placed at ``T_world_cam``."""
         us, vs = cam.pixel_grid(step)
-        shape = us.shape
-        d_cam = cam.ray_dirs_cam(us.ravel(), vs.ravel())
-        norm = np.linalg.norm(d_cam, axis=1)
-        d_w = (d_cam / norm[:, None]) @ np.asarray(T_world_cam)[:3, :3].T
+        d_unit, shape, norm = unit_rays(cam, step)
+        d_w = d_unit @ np.asarray(T_world_cam)[:3, :3].T
         o_w = np.broadcast_to(np.asarray(T_world_cam)[:3, 3], d_w.shape)
         t, prim, puv, hit = self._cast(o_w, d_w)
         face = np.where(hit, prim, -1)
@@ -116,6 +132,22 @@ class RaycastScene:
         return RayHits(us, vs, face.reshape(shape), depth.reshape(shape).astype(np.float32),
                        puv.reshape(shape + (2,)), cosv.reshape(shape).astype(np.float32),
                        p_obj.reshape(shape + (3,)))
+
+    def cast_hit(self, cam: Camera, T_world_cam: np.ndarray, step: int = 1) -> np.ndarray:
+        """``cast(cam, T_world_cam, step).hit`` alone: which sampled pixels see the model (2026-11-26).
+
+        The silhouettes of the pose and size fits read nothing else, and the depths, normals, points
+        and the per-ray origins took about half of each cast (1,710 casts, ~165 s of a 550 s iPad run).
+        The rays are computed by the same expressions as in ``cast`` and go to the same query, so the
+        mask is the same bit for bit (``tests/unit/test_speed_exact.py``)."""
+        d_unit, shape, _ = unit_rays(cam, step)
+        d_w = d_unit @ np.asarray(T_world_cam)[:3, :3].T
+        o = np.asarray(T_world_cam)[:3, 3]
+        if self._warp is not None:
+            hit = self._warp.cast_hit(o, d_w)
+        else:
+            _, _, _, hit = self._cast(np.broadcast_to(o, d_w.shape), d_w)
+        return hit.reshape(shape)
 
     def first_hit_distance(self, origins: np.ndarray, dirs: np.ndarray) -> np.ndarray:
         """Ray length to the first hit (inf on a miss); ``dirs`` need not be unit length."""

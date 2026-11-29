@@ -46,7 +46,8 @@ from ..geometry.transforms import inv_T
 from ..io.stray import iter_frames
 from ..surface.maps import ChartGeometry, lab_of
 from ..utils.logging import get_logger
-from .allframes import _align, _rectify, all_frame_poses, frame_resolution
+from .allframes import _align, _rectify_u8, all_frame_poses, frame_resolution
+from ..utils.speed import fast
 
 log = get_logger("flawmap.texture")
 
@@ -191,10 +192,14 @@ def _project_texels(Pw: np.ndarray, Nw: np.ndarray, cam, T: np.ndarray, min_cos:
 
 def collect_slot_samples(geom: ChartGeometry, geom_c: ChartGeometry, cmap: np.ndarray, passes: list[PassFrames],
                          own_p: np.ndarray, own_f: np.ndarray, reference: np.ndarray, ref_valid: np.ndarray, align: bool = True,
-                         align_down: int = 4, max_shift_mm: float = 4.0, min_cos: float = 0.2) -> tuple[np.ndarray, np.ndarray, dict]:
+                         align_down: int = 4, max_shift_mm: float = 4.0, min_cos: float = 0.2,
+                         cache: dict | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
     """(B, N, 3) uint8 samples of every owned slot (owners on the coarse grid, samples per texel) and
     which slots got one. ``reference`` (rows, cols, 3) float32 is the keyframe median on the chart
-    grid: the target of the coarse shading and of the alignment."""
+    grid: the target of the coarse shading and of the alignment. ``cache``: a dict shared by the rounds
+    of one chart; each frame's resampling onto the chart (uint8, lossless) and its valid texels are kept
+    there in the first round, and the next round, whose reference alone changes, starts from them
+    instead of decoding, projecting and resampling the frame again (2026-11-26)."""
     rows, cols = geom.shape
     N = len(geom.point)
     Nc = len(geom_c.point)
@@ -226,23 +231,19 @@ def collect_slot_samples(geom: ChartGeometry, geom_c: ChartGeometry, cmap: np.nd
         T_cad_world = inv_T(pf.T_world_cad)
         own_p_flat, own_f_flat = own_p.reshape(-1), own_f.reshape(-1)
         lut_cache = {}
-        for i, img in iter_frames(pf.video, frames_needed):
-            if pf.undist != "none":
-                from ..io.stray import distortion_lut, undistort_maps
-
-                lut = distortion_lut(pf.cap, i)
-                c = pf.cap.distortion_center[i]
-                if lut is not None and np.all(np.isfinite(c)):
-                    if c[0] > pf.cap.width or c[1] > pf.cap.height:
-                        c = c * (pf.cap.width / (2 * c[0]))
-                    key = (round(float(c[0]), 1), round(float(c[1]), 1))
-                    if key not in lut_cache:
-                        lut_cache[key] = undistort_maps(lut, (float(c[0]), float(c[1])), pf.cap.width, pf.cap.height,
-                                                        inverse=(pf.undist == "inverse"))
-                    img = cv2.remap(img, *lut_cache[key], cv2.INTER_LINEAR)
+        if cache is not None and all((pi, i) in cache for i in frames_needed):
+            source = ((i, None) for i in frames_needed)
+        else:
+            source = iter_frames(pf.video, frames_needed)
+        for i, img in source:
+            if cache is not None and (pi, i) in cache:
+                rect8, ok = cache[(pi, i)]
+            else:
+                rect8, ok = _frame_on_chart(pf, i, img, geom, Pw, Nw, min_cos, lut_cache)
+                if cache is not None:
+                    cache[(pi, i)] = (rect8, ok)
             stats["decoded"] += 1
-            u, v, ok = _project_texels(Pw, Nw, pf.cap.camera(i), pf.T_world_cam[i], min_cos)
-            rect = _rectify(img, geom, u, v)
+            rect = rect8.astype(np.float32)
             seen = np.zeros(rows * cols, bool)
             seen[geom.flat_index] = ok
             seen = seen.reshape(rows, cols)
@@ -261,7 +262,12 @@ def collect_slot_samples(geom: ChartGeometry, geom_c: ChartGeometry, cmap: np.nd
             # bins of this frame on the coarse grid, handed down to the texels
             c_cad = T_cad_world[:3, :3] @ pf.T_world_cam[i][:3, 3] + T_cad_world[:3, 3]
             bc = np.full(Nc, -1, np.int64)
-            cidx = np.unique(cm_safe[idx])
+            if fast("decompcache"):
+                mark = np.zeros(Nc, bool)        # np.unique's sorted values, without the sort (73 ms -> 2 ms)
+                mark[cm_safe[idx]] = True
+                cidx = np.flatnonzero(mark)
+            else:
+                cidx = np.unique(cm_safe[idx])
             bc[cidx] = _view_bins(geom_c, t1c, t2c, c_cad, cidx)
             ci = cm_safe[idx]
             b = bc[ci]
@@ -276,6 +282,27 @@ def collect_slot_samples(geom: ChartGeometry, geom_c: ChartGeometry, cmap: np.nd
     stats["shift_mm_p50"] = round(float(np.median(sh)), 3) if sh else None
     stats["shift_mm_p90"] = round(float(np.percentile(sh, 90)), 3) if sh else None
     return samples, filled, stats
+
+
+def _frame_on_chart(pf: PassFrames, i: int, img: np.ndarray, geom: ChartGeometry, Pw: np.ndarray, Nw: np.ndarray,
+                    min_cos: float, lut_cache: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Frame ``i`` (decoded ``img``) undistorted as the pass was, resampled onto the chart grid (uint8)
+    and the texels it sees (``_project_texels``)."""
+    if pf.undist != "none":
+        from ..io.stray import distortion_lut, undistort_maps
+
+        lut = distortion_lut(pf.cap, i)
+        c = pf.cap.distortion_center[i]
+        if lut is not None and np.all(np.isfinite(c)):
+            if c[0] > pf.cap.width or c[1] > pf.cap.height:
+                c = c * (pf.cap.width / (2 * c[0]))
+            key = (round(float(c[0]), 1), round(float(c[1]), 1))
+            if key not in lut_cache:
+                lut_cache[key] = undistort_maps(lut, (float(c[0]), float(c[1])), pf.cap.width, pf.cap.height,
+                                                inverse=(pf.undist == "inverse"))
+            img = cv2.remap(img, *lut_cache[key], cv2.INTER_LINEAR)
+    u, v, ok = _project_texels(Pw, Nw, pf.cap.camera(i), pf.T_world_cam[i], min_cos)
+    return _rectify_u8(img, geom, u, v), ok
 
 
 # ---------------------------------------------------------------------------- 4. per texel
@@ -375,8 +402,10 @@ def decompose_chart(geom: ChartGeometry, passes: list[PassFrames], reference_rgb
     res_f = best_c[:, cm_safe]                                    # (B, N) resolution of each texel's slot
     res_f[:, cmap < 0] = np.inf
     rinfo = []
+    # the rounds differ only in the reference: round 0's frames on the chart serve round 1 too
+    cache = {} if (rounds > 1 and align and geom.chart in ("screen", "back") and fast("decompcache")) else None
     for rnd in range(max(1, rounds)):
-        samples, have, sinfo = collect_slot_samples(geom, geom_c, cmap, passes, own_p, own_f, ref, rv, align=align)
+        samples, have, sinfo = collect_slot_samples(geom, geom_c, cmap, passes, own_p, own_f, ref, rv, align=align, cache=cache)
         out = fuse(samples, res_f, have)
         rinfo.append(sinfo)
         log(f"  decompose {geom.chart} round {rnd}: {sinfo['decoded']} frames, {sinfo['aligned']} aligned "
@@ -396,6 +425,7 @@ def decompose_chart(geom: ChartGeometry, passes: list[PassFrames], reference_rgb
             del samples
         else:
             break
+    cache = None
     t2 = time.time()
     rbest = np.where(have, res_f, np.inf).min(0)
     owner_p = own_p[:, cm_safe]

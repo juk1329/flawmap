@@ -31,6 +31,17 @@ def _cast_kernel(mesh_id: wp.uint64, origins: wp.array(dtype=wp.vec3), dirs: wp.
         v_out[i] = 0.0
 
 
+@wp.kernel
+def _hit_kernel(mesh_id: wp.uint64, origin: wp.vec3, dirs: wp.array(dtype=wp.vec3), hit_out: wp.array(dtype=wp.uint8)):
+    # the same query as _cast_kernel from one shared origin; only whether it hits (2026-11-26)
+    i = wp.tid()
+    q = wp.mesh_query_ray(mesh_id, origin, dirs[i], 1.0e7)
+    if q.result:
+        hit_out[i] = wp.uint8(1)
+    else:
+        hit_out[i] = wp.uint8(0)
+
+
 class WarpCaster:
     """Static triangle mesh on the GPU; ``cast`` returns hit distance, face and barycentrics."""
 
@@ -66,3 +77,20 @@ class WarpCaster:
             b[s:e, 1] = 1.0 - u - v
         hit = face >= 0
         return np.where(hit, t, np.inf), face, b, hit
+
+    def cast_hit(self, origin: np.ndarray, dirs: np.ndarray, chunk: int = 4_000_000) -> np.ndarray:
+        """Whether each ray from one ``origin`` hits: ``cast(...)[3]`` for a shared origin, without
+        uploading an origin per ray or downloading distances, faces and barycentrics. The origin and
+        the directions are rounded to float32 exactly as in ``cast`` and the query is the same, so the
+        answer is the same bit for bit."""
+        n = len(dirs)
+        out = np.empty(n, bool)
+        o = wp.vec3(*np.asarray(origin, np.float32).tolist())
+        dirs = np.asarray(dirs, np.float32)
+        for s in range(0, n, chunk):
+            e = min(n, s + chunk)
+            d_d = wp.array(np.ascontiguousarray(dirs[s:e]), dtype=wp.vec3, device=self.device)
+            h_d = wp.empty(e - s, dtype=wp.uint8, device=self.device)
+            wp.launch(_hit_kernel, dim=e - s, inputs=[self.mesh.id, o, d_d, h_d], device=self.device)
+            out[s:e] = h_d.numpy().astype(bool)
+        return out

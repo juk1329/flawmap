@@ -38,7 +38,6 @@ import cv2
 import numpy as np
 
 from ...anchor.parametric import CHARTS
-from ...export.bundle import atlas_layout
 from ...utils.logging import get_logger
 from ..context import View
 from ..render import PlateRaster, atlas_sampler, chart_grid, chart_outline_mask
@@ -122,7 +121,7 @@ class C4PlateGS(Candidate):
         dev = "cuda"
         t0 = time.time()
         tex = cv2.cvtColor(cv2.imread(str(ctx.base_run / "bundle" / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        lay = atlas_layout(model)
+        lay = ctx.bundle_layout()
         sample = atlas_sampler(tex, lay, model)
         raster = PlateRaster(model)
         # initial grid on the face
@@ -240,7 +239,7 @@ class C4PlateGS(Candidate):
         d = read_ply(self.art / "splat.ply")
         self.g = {k: torch.from_numpy(v).cuda() for k, v in d.items()}
         tex = cv2.cvtColor(cv2.imread(str(self.art / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        self.sample = atlas_sampler(tex, atlas_layout(self.ctx.model), self.ctx.model)
+        self.sample = atlas_sampler(tex, self.ctx.bundle_layout(), self.ctx.model)
         self.raster = PlateRaster(self.ctx.model)
 
     def render(self, view: View):

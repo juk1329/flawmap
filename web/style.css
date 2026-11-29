@@ -89,8 +89,12 @@ h1 { font-size: 22px; font-weight: 600; margin: 0; }
 /* spin view */
 #viewspin { display: grid; grid-template-rows: 1fr auto auto auto; padding: 0 20px 8px; }
 #viewspin[hidden] { display: none; }
-.spinframe { position: relative; min-height: 0; display: grid; place-items: center; cursor: ew-resize; user-select: none; touch-action: none; }
-#spinimg { max-width: 100%; max-height: 100%; display: block; border-radius: 6px; }
+/* one cell of definite size, so the frame's max-height: 100% fits it; with an auto row the frame kept its natural size
+   and covered the hint and the recording buttons below it (11-21) */
+.spinframe { position: relative; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center;
+  overflow: hidden; cursor: ew-resize; user-select: none; touch-action: none; }
+/* not draggable: a mouse drag on the picture started the browser's own image drag and cancelled the turn (11-21) */
+#spinimg { max-width: 100%; max-height: 100%; display: block; border-radius: 6px; -webkit-user-drag: none; user-select: none; }
 #spinovl { position: absolute; pointer-events: none; }
 .hint, .spinmeta { margin: 6px 0 0; font-size: 13px; color: var(--ink-2); }
 .seg.passes { justify-self: start; margin-top: 8px; }

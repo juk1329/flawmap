@@ -38,6 +38,8 @@ import math
 import cv2
 import numpy as np
 
+from ..utils.speed import fast
+
 
 def texel_of(w: np.ndarray, H: int, W: int) -> tuple[np.ndarray, np.ndarray]:
     """Row and column of the texel holding unit directions ``w`` (..., 3)."""
@@ -52,8 +54,13 @@ def support(w: np.ndarray, fid: np.ndarray, H: int, W: int, min_px: int = 20) ->
     """Distinct frames (of ids ``fid``) with at least ``min_px`` lookups in each texel (H, W)."""
     r, c = texel_of(np.asarray(w, np.float32), H, W)
     key = (np.asarray(fid, np.int64) * H + r) * W + c
-    k, n = np.unique(key, return_counts=True)
-    k = k[n >= min_px]
+    if fast("envcount") and len(key) and key.min() >= 0:
+        # the same counts as np.unique's, by counting into the (frame, texel) bins directly: 124 M keys
+        # took ~10 s to sort for 1.4 M possible bins (2026-11-26)
+        k = np.flatnonzero(np.bincount(key) >= min_px)
+    else:
+        k, n = np.unique(key, return_counts=True)
+        k = k[n >= min_px]
     cell = k % (H * W)
     out = np.zeros(H * W, np.int64)
     np.add.at(out, cell, 1)

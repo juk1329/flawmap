@@ -50,7 +50,7 @@ def available() -> bool:
 def silhouette(scene: RaycastScene, cam: Camera, T_cad_cam: np.ndarray, scale: float = 0.25) -> np.ndarray:
     """Boolean mask of the model seen from a camera (``T_cad_cam``: camera pose in the model frame),
     at ``scale`` of the frame size."""
-    return scene.cast(cam.scaled(scale), T_cad_cam, step=1).hit
+    return scene.cast_hit(cam.scaled(scale), T_cad_cam, step=1)
 
 
 def box_of(mask: np.ndarray, pad: float = 0.04) -> np.ndarray | None:

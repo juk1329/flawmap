@@ -79,3 +79,73 @@ def test_frame_exclusions_cover_buttons(iphone12):
     for e in ex.values():
         span = (e["s1"] - e["s0"]) % iphone12.perimeter
         assert 3.0 < span < 60.0
+
+
+def test_a_view_without_edge_matches_keeps_the_residual_finite(iphone12):
+    """A keyframe whose outline meets no image edge (the device mostly outside the frame, blur, glare)
+    must not make the registration's per-view median, and so the pass's, NaN: a 28 s phone recording
+    was rejected as DEVICE_NOT_FOUND with a well-fitted pose that way (2026-11-20)."""
+    import cv2
+
+    from flawmap.anchor.parametric import rest_pose
+    from flawmap.anchor.register import register_device
+    from flawmap.geometry.camera import Camera
+    from flawmap.geometry.transforms import inv_T
+    from flawmap.segment.device_masks import silhouette
+    from flawmap.surface.raycast import RaycastScene
+
+    T0 = rest_pose(iphone12, "back")                       # T_world_cad
+    cam = Camera(np.array([[700.0, 0, 320], [0, 700.0, 240], [0, 0, 1]]), 640, 480)
+    look = np.eye(4)                                       # 350 mm above the device, looking down (OpenCV axes)
+    look[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    look[:3, 3] = T0[:3, 3] + [0.0, 0.0, 350.0]
+    sc = RaycastScene(iphone12.mesh, None)
+    sil = silhouette(sc, cam, inv_T(T0) @ look, 1.0)
+    img = np.where(sil, 200, 60).astype(np.uint8)
+    img = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), (3, 3), 0)
+    blank = np.full_like(img, 120)                         # the same view with no edge anywhere
+    frames, cams, Twc = {0: img, 1: blank}, {0: cam, 1: cam}, {0: look, 1: look}
+    reg = register_device(iphone12, frames, cams, Twc, T0, searches=(4.0, 3.0), log=lambda *a: None)
+    assert 0 in reg.per_view and 1 not in reg.per_view
+    assert all(np.isfinite(v["median_px"]) for v in reg.per_view.values())
+    assert reg.rounds[-1]["views_unmatched"] == 1
+
+
+def test_atlas_layout_keeps_large_phones_apart(iphone12):
+    """The fixed phone layout fits the iPhone 12; a larger phone (a 166.8 x 76.6 mm Galaxy) gets its
+    own layout, so the frame band and the back chart no longer cover the faces (2026-11-20)."""
+    from flawmap.anchor.parametric import build_device_model
+    from flawmap.anchor.template import template_spec
+    from flawmap.export.bundle import ATLAS, ATLAS_H, ATLAS_W, atlas_layout
+
+    assert atlas_layout(iphone12) == ATLAS
+    for L, W, T, r in ((166.8, 76.6, 6.1, 6.9), (160.8, 78.1, 7.4, 9.0), (142.0, 71.5, 7.9, 9.0)):
+        m = build_device_model(template_spec(L, W, T, r))
+        lay = atlas_layout(m)
+        fw, fh = m.chart_size("screen")
+        bw, bh = m.chart_size("frame")
+        sx, sy, sr = lay["screen"]
+        bx, by, br = lay["back"]
+        fx, fy, frr = lay["frame"]
+        assert sx + fw / sr <= bx                              # screen left of the back
+        assert sy + fh / sr <= fy and by + fh / br <= fy       # both faces above the band
+        assert bx + fw / br <= ATLAS_W and fy + bh / frr <= ATLAS_H and fx + bw / frr <= ATLAS_W
+
+
+def test_a_bundle_is_read_with_the_layout_it_was_written_with(tmp_path):
+    """Bundles store their atlas layout since 2026-11-20; an older one is read with the earlier rule
+    (a 148.4 x 73.6 mm phone took the fixed layout then and gets its own now)."""
+    import json
+
+    from flawmap.anchor.parametric import build_device_model
+    from flawmap.anchor.template import template_spec
+    from flawmap.export.bundle import ATLAS, atlas_layout, layout_of_bundle
+
+    m = build_device_model(template_spec(148.4, 73.6, 7.0, 8.0))
+    (tmp_path / "defects.json").write_text(json.dumps({"atlas": {"width": 4096, "height": 2048}}))
+    assert layout_of_bundle(tmp_path, m) == ATLAS
+    lay = atlas_layout(m)
+    assert lay != ATLAS
+    (tmp_path / "defects.json").write_text(json.dumps({"atlas": {"width": 4096, "height": 2048,
+                                                                  "charts": {k: list(v) for k, v in lay.items()}}}))
+    assert layout_of_bundle(tmp_path, m) == lay

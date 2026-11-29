@@ -47,8 +47,8 @@ import cv2
 import numpy as np
 
 from ...anchor.parametric import CHARTS
-from ...export.bundle import atlas_layout
 from ..render import PlateRaster, atlas_sampler, chart_grid, chart_outline_mask
+from ...utils.speed import fast
 from .base import Candidate
 
 RES = 0.25          # mm per texel of the stored views
@@ -182,7 +182,7 @@ class C2ULR(Candidate):
             self.active = distinct_views(self.vdirs, [m.get("valid", 1.0) for m in meta["views"]])
             self.fixed = cover_views(self.vdirs, self.cover, active=self.active)
         tex = cv2.cvtColor(cv2.imread(str(self.art / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        self.sample = atlas_sampler(tex, atlas_layout(self.ctx.model), self.ctx.model)
+        self.sample = atlas_sampler(tex, self.ctx.bundle_layout(), self.ctx.model)
         self.raster = PlateRaster(self.ctx.model)
 
     def render(self, view):
@@ -219,6 +219,17 @@ class C2ULR(Candidate):
         ramps kept took the share down where many views sit at nearly the same angle (cc53da7c23 test
         frames: held 0.41 on average, C7's detail 0.28 -> 0.23, C2 22.6 -> 20.7 dB); weights falling as
         1/theta^2 changed little (2026-11-19, runs/compare/r5_figures/variants)."""
+        parts = self.blend_parts(P, d, uv, eye, extra)
+        share = self.share_of(parts, self.fade)
+        if extra is not None:
+            return parts[0], share, parts[6]
+        return parts[0], share
+
+    def blend_parts(self, P: np.ndarray, d: np.ndarray, uv: np.ndarray, eye: np.ndarray, extra=None):
+        """Everything of ``blend_views`` that the fade does not change: (ulr, ok, cover, held, t_eff,
+        near_cap, extra blended or None). ``share_of`` turns it into the share for a fade, so C7's
+        choice of settings computes it once per frame (2026-11-26); the expressions are those of
+        round 5, in the same order, so ``blend_views`` gives the same numbers bit for bit."""
         e = eye / np.linalg.norm(eye)
         active = getattr(self, "active", None)
         near = select_views(self.vdirs, e, self.fixed, active=active)
@@ -250,12 +261,16 @@ class C2ULR(Candidate):
         cover = asum / np.maximum(wsum, 1e-9)
         held = np.clip(wsum / ((1.0 - HELD_REF_DEG / ANGLE_CAP) / HELD_REF_DEG), 0, 1)
         t_eff = np.where(ok, tsum / np.maximum(wsum, 1e-9), ANGLE_CAP)
-        fade = np.clip((t_eff - self.fade[0]) / (self.fade[1] - self.fade[0]), 0, 1)
         near_cap = np.clip((ANGLE_CAP - t_eff) / CAP_RAMP_DEG, 0, 1)
-        share = np.where(ok, (1.0 - fade) * cover * held * near_cap, 0.0)
-        if extra is not None:
-            return ulr, share, out_ex / np.maximum(wsum, 1e-9)[:, None]
-        return ulr, share
+        ex = out_ex / np.maximum(wsum, 1e-9)[:, None] if extra is not None else None
+        return ulr, ok, cover, held, t_eff, near_cap, ex
+
+    @staticmethod
+    def share_of(parts, fade_deg) -> np.ndarray:
+        """The blend's share per point for the fade ``fade_deg`` (start, end) from ``blend_parts``."""
+        _, ok, cover, held, t_eff, near_cap, _ = parts
+        fade = np.clip((t_eff - fade_deg[0]) / (fade_deg[1] - fade_deg[0]), 0, 1)
+        return np.where(ok, (1.0 - fade) * cover * held * near_cap, 0.0)
 
     # ------------------------------------------------------------------ web
     def export_web(self, web: Path) -> dict:
@@ -270,7 +285,7 @@ class C2ULR(Candidate):
             shutil.rmtree(web / "views")
         shutil.copytree(self.art / "views", web / "views")
         meta = json.loads((self.art / "views.json").read_text())
-        lay = atlas_layout(self.ctx.model)
+        lay = self.ctx.bundle_layout()
         return {
             "chart": meta["chart"], "res_mm": meta["res_mm"], "shape": meta["shape"],
             "chart_size_mm": list(self.ctx.model.chart_size(meta["chart"])), "atlas": {"w": 4096, "h": 2048, "layout": lay},
@@ -291,7 +306,7 @@ class FaceGrid:
         model, chart = ctx.model, ctx.face
         self.res = res
         tex = cv2.cvtColor(cv2.imread(str(ctx.base_run / "bundle" / "texture.jpg")), cv2.COLOR_BGR2RGB)
-        sample = atlas_sampler(tex, atlas_layout(model), model)
+        sample = atlas_sampler(tex, ctx.bundle_layout(), model)
         self.P, _, self.shape = chart_grid(model, chart, res)
         rows, cols = self.shape
         U, V = np.meshgrid((np.arange(cols) + 0.5) * res, (np.arange(rows) + 0.5) * res)
@@ -445,6 +460,10 @@ def turn_jump(cand) -> float:
     from ..stress import stress_views
 
     views = [v for v in stress_views(cand.ctx.model, cand.ctx.face) if v.name.split()[0] == "turn30"]
+    if fast("turnjump"):
+        from ..metrics import turn_jump_only
+
+        return turn_jump_only(cand.ctx, cand.render, views)
     st = stress_scores(cand.ctx, cand.render, views, (np.full(3, -1.0), np.full(3, 2.0)))
     return float(st.get("flicker", {}).get("jump", 0.0))
 

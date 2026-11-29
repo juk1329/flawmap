@@ -24,6 +24,7 @@ from ..anchor.parametric import CHARTS, DeviceModel
 from ..geometry.camera import Camera
 from ..geometry.transforms import inv_T
 from .raycast import RaycastScene
+from ..utils.speed import fast
 
 DEFAULT_RES = {"screen": 0.1, "back": 0.1, "frame": 0.05}
 MAX_FACE_TEXELS = 3.0e6     # per face; per-view samples cost ~5 bytes per texel and view
@@ -136,6 +137,12 @@ def _bilinear_rgb(img: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
     y = np.clip(v, 0, h - 1.001)
     x0, y0 = x.astype(np.int64), y.astype(np.int64)
     fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    if fast("gather8"):
+        # the four neighbours gathered as uint8 and then made float: the same values as gathering from the
+        # whole frame made float first, without converting 8 M pixels for every chart (2026-11-26)
+        p00, p01 = img[y0, x0].astype(np.float32), img[y0, x0 + 1].astype(np.float32)
+        p10, p11 = img[y0 + 1, x0].astype(np.float32), img[y0 + 1, x0 + 1].astype(np.float32)
+        return (p00 * (1 - fx) + p01 * fx) * (1 - fy) + (p10 * (1 - fx) + p11 * fx) * fy
     f = img.astype(np.float32)
     return (f[y0, x0] * (1 - fx) + f[y0, x0 + 1] * fx) * (1 - fy) + (f[y0 + 1, x0] * (1 - fx) + f[y0 + 1, x0 + 1] * fx) * fy
 
@@ -255,12 +262,26 @@ def lab_of(rgb_u8: np.ndarray) -> np.ndarray:
     return lab
 
 
+def _sort_rows(x: np.ndarray) -> np.ndarray:
+    """``x`` sorted along axis 0: on the GPU when there is one (sorting gives the same values in the same
+    places whatever does it; 2026-11-26), else in place with numpy."""
+    if fast("gpusort") and x.size >= 1_000_000:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return torch.sort(torch.from_numpy(np.ascontiguousarray(x)).cuda(), dim=0).values.cpu().numpy()
+        except Exception:       # no torch, out of GPU memory: numpy below
+            pass
+    x.sort(axis=0)
+    return x
+
+
 def masked_percentiles(values: np.ndarray, valid: np.ndarray, qs: tuple[float, ...]) -> list[np.ndarray]:
     """Per-column percentiles of ``values`` (V, N) over rows where ``valid``; NaN where no row is
     valid. Sorting with +inf for invalid rows keeps it vectorised (np.nanpercentile loops in Python
     over columns and took >10 min for 1.2M texels)."""
-    x = np.where(valid, values.astype(np.float32), np.inf)
-    x.sort(axis=0)
+    x = _sort_rows(np.where(valid, values.astype(np.float32), np.inf))
     n = valid.sum(0)
     out = []
     for q in qs:

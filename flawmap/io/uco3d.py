@@ -139,6 +139,26 @@ def read_frames(seq: Uco3dSequence, frame_numbers: list[int], undistorted: bool 
     return out
 
 
+def iter_video_frames(seq: Uco3dSequence, frame_numbers: list[int], undistorted: bool = True, masks: bool = False):
+    """``(frame number, image)`` of annotated frames in video order, decoding the video once: the same
+    images as ``read_frames`` (same decoder, same undistortion), for callers that went through the video
+    in pieces or one frame at a time and so decoded it from the start each time (2026-11-26: the
+    realistic view's occlusion test read the mask video from frame 0 for every frame)."""
+    from .stray import iter_frames
+
+    by_vi: dict[int, list[int]] = {}
+    for fn in frame_numbers:
+        by_vi.setdefault(seq.video_index(fn), []).append(fn)
+    src = seq.root / ("mask_video.mkv" if masks else "rgb_video.mp4")
+    for vi, img in iter_frames(src, sorted(by_vi)):
+        for fn in by_vi[vi]:
+            if masks:
+                m = (img[..., 0] if img.ndim == 3 else img) > 127
+                yield fn, (undistort(m.astype(np.uint8), seq.K[fn], seq.k1[fn]).astype(bool) if undistorted else m)
+            else:
+                yield fn, (undistort(img, seq.K[fn], seq.k1[fn]) if undistorted else img)
+
+
 def read_points(seq: Uco3dSequence, segmented: bool = True) -> np.ndarray:
     from plyfile import PlyData
 

@@ -38,6 +38,8 @@ from .poses.board import BoardSpec
 from .surface.maps import ChartMaps, ViewSamples, chart_geometry, collect_samples, compute_stats, coverage, prefer_sharp_views
 from .utils.io import write_json
 from .utils.logging import add_file_handler, get_logger
+from .utils.speed import fast
+from .utils.timing import OFF, Times
 
 log = get_logger("flawmap.pipeline")
 
@@ -386,12 +388,16 @@ def share_located(passes: list[PassInput], decs: list, locs: list) -> list:
 def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframes: int = 140, reg_views: int = 36,
                        poses_mode: str = "auto", stages: _Stages | None = None, max_reg_px: float = 1.5,
                        plate=None, refine: str | None = None, segment: bool = False, locate: bool = True,
-                       fit_plate: bool = False) -> PreparedPass:
+                       fit_plate: bool = False, for_size: bool = False, outline: bool = True) -> PreparedPass:
     """A Stray Scanner pass: keyframes, camera poses (board, ARKit), model registration.
     Without a board the device is first located (``anchor.locate``: SAM 2 masks of every keyframe,
     the footprint plate, the floor's height from the images); its masks then join the image edges
     in the pose fit and the registration, judge pose alternatives and keep floor pixels out of the
-    colour samples. ``segment``: SAM 2 masks also for board passes (from the first registration)."""
+    colour samples. ``segment``: SAM 2 masks also for board passes (from the first registration).
+    ``for_size``: the size estimate's preparation (``estimate_device``), which reads only the frames,
+    cameras, poses, masks and the plate scale: the mask IoU report, the other-face check and the outline
+    residuals are not computed (2026-11-26; nothing else depends on them there). ``outline``: False when
+    the run's model is a fitted plate, whose outline residuals ``process`` does not read."""
     stages = stages or _Stages(1, None)
     t0 = time.time()
     located_info, lmasks, plate_scale = None, None, None
@@ -492,8 +498,8 @@ def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframe
     def _register(T_wc, srch, T0=None):
         r = register_device(model, {i: frames[i] for i in reg_ids}, cams, T_wc, T_init if T0 is None else T0, searches=srch,
                             masks=masks, log=lambda m: log.info(f"[{p.name}]{m}"))
-        pv_ = list(r.per_view.values())
-        return r, (float(np.median([v["median_px"] for v in pv_])) if pv_ else float("inf"))
+        vals = [v["median_px"] for v in r.per_view.values() if np.isfinite(v["median_px"])]
+        return r, (float(np.median(vals)) if vals else float("inf"))
 
     reg, med_px = _register(poses.T_world_cam, searches)
 
@@ -502,7 +508,7 @@ def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframe
 
         return iou_report(model, masks, cams, {i: inv_T(r.T_world_cad) @ T_wc[i] for i in masks if i in T_wc})
 
-    if masks is not None:
+    if masks is not None and (not for_size or refine == "colmap"):
         mask_iou = _iou(poses.T_world_cam, reg)
         log.info(f"[{p.name}]  mask IoU {mask_iou['iou_p50']} (p10 {mask_iou['iou_p10']}) with {pose_mode} poses")
     if segment and masks is None:
@@ -562,8 +568,11 @@ def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframe
         raise FlawmapError("DEVICE_NOT_FOUND", f"[{p.name}] outline residual {med_px:.2f} px after registration")
     Tcad = {i: inv_T(reg.T_world_cad) @ poses.T_world_cam[i] for i in poses.frames}
     stages.at("register", p_i, 0.5)
-    edges = edge_residuals(model, frames, cams, poses.T_world_cam, reg.T_world_cad, views=_spread(pose_ids, 100))
-    s_p, r_p = outline_samples(model, edges)
+    if outline and not for_size:
+        edges = edge_residuals(model, frames, cams, poses.T_world_cam, reg.T_world_cad, views=_spread(pose_ids, 100))
+        s_p, r_p = outline_samples(model, edges)
+    else:
+        s_p, r_p = np.zeros(0), np.zeros(0)
     g_frames = {_gid(p_i, i): frames[i] for i in poses.frames}
     info = {_gid(p_i, i): {"pass": p.name, "frame": int(i), "time_s": float(cap.timestamps[i] - cap.timestamps[0])} for i in poses.frames}
     rep = {"name": p.name, "face_up": p.face_up, "root": str(p.root), "n_frames": len(cap), "n_keyframes": len(frames),
@@ -574,9 +583,12 @@ def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframe
                             "median_mm": float(np.median([v["median_mm"] for v in pv])) if pv else None},
            "video": {k: v for k, v in cap.info.items() if k != "ffmpeg_banner"}}
     # one recording all round a stand shows the other face too: texture and inspect it as well
-    other = other_face_seen(model, cams, Tcad, p.face_up, mask_iou.get("per_frame") if mask_iou else None)
+    if for_size:
+        other = {"face": "back" if p.face_up == "screen" else "screen", "use": False, "why": "not checked (size estimate)"}
+    else:
+        other = other_face_seen(model, cams, Tcad, p.face_up, mask_iou.get("per_frame") if mask_iou else None)
+        log.info(f"[{p.name}]  other face ({other['face']}): {'used' if other['use'] else 'not used'}, {other['why']}")
     rep["other_face"] = other
-    log.info(f"[{p.name}]  other face ({other['face']}): {'used' if other['use'] else 'not used'}, {other['why']}")
     prep = PreparedPass(p.name, p.face_up, g_frames, {_gid(p_i, i): cams[i] for i in poses.frames},
                         {_gid(p_i, i): Tcad[i] for i in poses.frames},
                         {_gid(p_i, i): quality[i]["sharpness"] for i in poses.frames}, info, p.root / "rgb.mp4", rep, s_p, r_p, pose_mode,
@@ -790,6 +802,42 @@ def coverage_advice(maps: dict[str, ChartMaps], model, cov: dict, good_views: in
     return out
 
 
+def framing_report(pp: PreparedPass, model) -> dict:
+    """How much of the device's outline each keyframe of a pass saw (the length x width rectangle at mid
+    thickness, 200 points): shares of keyframes with all of it in the frame, half or more, less."""
+    W, L = model.spec.width / 2, model.spec.length / 2
+    t = np.linspace(0, 1, 50, endpoint=False)
+    xy = np.concatenate([np.c_[-W + 2 * W * t, np.full_like(t, L)], np.c_[np.full_like(t, W), L - 2 * L * t],
+                         np.c_[W - 2 * W * t, np.full_like(t, -L)], np.c_[np.full_like(t, -W), -L + 2 * L * t]])
+    X = np.c_[xy, np.zeros(len(xy))]
+    n = {"whole": 0, "half_or_more": 0, "less_than_half": 0}
+    for i in pp.frames:
+        cam, T = pp.cams[i], inv_T(pp.T_cad_cam[i])
+        Xc = X @ T[:3, :3].T + T[:3, 3]
+        z = np.maximum(Xc[:, 2], 1e-6)
+        u, v = cam.K[0, 0] * Xc[:, 0] / z + cam.K[0, 2], cam.K[1, 1] * Xc[:, 1] / z + cam.K[1, 2]
+        share = float(np.mean((Xc[:, 2] > 1.0) & (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)))
+        n["whole" if share > 0.999 else "half_or_more" if share >= 0.5 else "less_than_half"] += 1
+    k = max(1, sum(n.values()))
+    return {"keyframes": sum(n.values()), **{key: round(c / k, 3) for key, c in n.items()}}
+
+
+def framing_advice(prepared: list[PreparedPass], model, cut_share: float = 0.25) -> list[str]:
+    """Retake advice when a pass mostly filmed the device too close to see it whole: its pose correction
+    and size rest on the outline, and thin marks blur more that close. Processing goes on either way.
+    A 28 s Galaxy recording from 16 cm (2026-11-20) saw less than half of the outline in 34 % of its
+    keyframes; the team's iPad recordings at most 19 %, the synthetic ones none."""
+    out = []
+    for pp in prepared:
+        fr = framing_report(pp, model)
+        pp.report["framing"] = fr
+        if fr["less_than_half"] > cut_share:
+            how = {"screen": "화면이 위로 온 촬영", "back": "뒷면이 위로 온 촬영"}.get(pp.face_up, "촬영")
+            out.append(f"{how}에서 기기가 화면 밖으로 많이 잘렸습니다(장면의 {round(fr['less_than_half'] * 100)}%가 기기 외곽의 "
+                       f"절반도 담지 못함). 기기 전체가 화면의 30–60%를 차지하도록 조금 떨어져서 찍으면 크기와 하자를 더 정확하게 잽니다.")
+    return out
+
+
 def run(passes: list[PassInput], device: str, out: str | Path, keyframes: int = 140, reg_views: int = 36,
         detect_cfg: dict | None = None, board_square_mm: float | None = None, poses: str = "auto",
         progress: Progress | None = None, meta: dict | None = None, board_path: str | Path | None = None,
@@ -804,6 +852,9 @@ def run(passes: list[PassInput], device: str, out: str | Path, keyframes: int = 
     stages = _Stages(len(passes), progress)
     anchor, meta = "cad", dict(meta or {})
     plates: list = [None] * len(passes)
+    # seconds of the steps before the stage clock starts (decoding, location, the size fit); only
+    # recorded in run.json, 2026-11-26
+    T = Times()
     # 1. every pass decoded once; the passes without a printed board are located (SAM 2 masks, the
     #    footprint plate, the floor's height from the images), and what one pass measures cleanly is
     #    shared with the others (anchor.locate, share_located)
@@ -811,9 +862,16 @@ def run(passes: list[PassInput], device: str, out: str | Path, keyframes: int = 
 
     have_sam = sam2_available() and poses != "board"
     if have_sam:
-        decs = [decode_pass(p, keyframes, board) for p in passes]
-        locs = [locate_pass(p, d) if (poses == "boardless" or not board_in_view(d, board)) else None for p, d in zip(passes, decs)]
-        locs = share_located(passes, decs, locs)
+        decs = []
+        for p in passes:
+            with T("pre_decode"), T(f"pre_decode.{p.name}"):
+                decs.append(decode_pass(p, keyframes, board))
+        locs = []
+        for p, d in zip(passes, decs):
+            with T("pre_locate"), T(f"pre_locate.{p.name}"):
+                locs.append(locate_pass(p, d) if (poses == "boardless" or not board_in_view(d, board)) else None)
+        with T("pre_locate"):
+            locs = share_located(passes, decs, locs)
         plates = [l.plate if l is not None else None for l in locs]
         meta["located"] = [None if l is None else {"pass": p.name, **(l.plate.info if l.plate is not None else {})}
                            for p, l in zip(passes, locs)]
@@ -821,23 +879,26 @@ def run(passes: list[PassInput], device: str, out: str | Path, keyframes: int = 
         if not have_sam and poses != "board":
             # no SAM 2: the colour floor mosaic (anchor.floor_outline); with --poses auto a printed mat may
             # be in view, and measure_plates then leaves those passes to the board path
-            plates = measure_plates(passes, board if poses == "auto" else None)
-        spec, how = estimate_device(passes, board, keyframes=keyframes, poses=poses, plates=plates)
+            with T("pre_floor_plates"):
+                plates = measure_plates(passes, board if poses == "auto" else None)
+        with T("pre_size"):
+            spec, how = estimate_device(passes, board, keyframes=keyframes, poses=poses, plates=plates, times=T)
         meta["device_estimate"] = how
         anchor = "cad-estimated" if spec.slug != "template" else "template"
         device = spec.slug
         model = build_device_model(spec)
     else:
         model = build_device_model(DeviceSpec.by_slug(device))
+    T.add("pre_total", time.time() - t_start)
     prepared = [prepare_stray_pass(p, p_i, model, board, keyframes, reg_views, poses, stages, plate=plates[p_i], refine=refine,
-                                   segment=segment)
+                                   segment=segment, outline=anchor != "template" or not fast("skipunused"))
                 for p_i, p in enumerate(passes)]
     clear_decoded()
     for pp in prepared:
         log.info(f"[{pp.name}] done in {pp.report['seconds']:.0f}s")
     meta.setdefault("quality", {"refine": refine, "sharp_views": sharp_views, "segment": segment})
     return process(prepared, model, out, device, detect_cfg=detect_cfg, stages=stages, t_start=t_start, meta=meta, anchor=anchor,
-                   sharp_views=sharp_views)
+                   sharp_views=sharp_views, timing_pre=T.snapshot())
 
 
 def measure_plates(passes: list[PassInput], board: BoardSpec | None = None) -> list:
@@ -880,7 +941,7 @@ def measure_plates(passes: list[PassInput], board: BoardSpec | None = None) -> l
 
 
 def estimate_device(passes: list[PassInput] | PassInput, board: BoardSpec, keyframes: int = 140, poses: str = "auto",
-                    tol_mm: float = 1.0, plates: list | None = None, plate=None):
+                    tol_mm: float = 1.0, plates: list | None = None, plate=None, times=OFF):
     """Model unknown: pose every pass with a plate (the located or floor-mosaic plate when there is one,
     else a generic phone), fit one plate size to the outlines of all passes together
     (``anchor.template.fit_dimensions_multi``), and take the drawing-based device whose length and
@@ -901,16 +962,35 @@ def estimate_device(passes: list[PassInput] | PassInput, board: BoardSpec, keyfr
     else:
         spec0 = template_spec(**GENERIC_PHONE)
     preps, used = [], []
-    for k, p in enumerate(passes):
+
+    def top_measured(k: int) -> bool:
+        return plates[k] is not None and plates[k].top_height is not None and not plates[k].info.get("top_shared")
+
+    def pose_for_size(k: int, p: PassInput) -> None:
         try:
-            preps.append(prepare_stray_pass(p, k, build_device_model(spec0), board, keyframes, 24, poses, None, max_reg_px=3.0,
-                                            plate=plates[k], fit_plate=True))
-            preps[-1]._top_measured = plates[k] is not None and plates[k].top_height is not None and not plates[k].info.get("top_shared")
+            with times("pre_size_prepare"), times(f"pre_size_prepare.{p.name}"):
+                preps.append(prepare_stray_pass(p, k, build_device_model(spec0), board, keyframes, 24, poses, None, max_reg_px=3.0,
+                                                plate=plates[k], fit_plate=True, for_size=fast("skipunused")))
+            preps[-1]._top_measured = top_measured(k)
             used.append(p.name)
         except FlawmapError as e:
             if k == 0 and len(passes) == 1:
                 raise
             log.warning(f"[{p.name}] (size) pass left out of the size fit: {e.code} {e.detail}")
+
+    # the size comes from the passes that measured their own top face when there are any (``sized``
+    # below), so the others are posed only if none of those can be (2026-11-26: the iPad's screen pass
+    # took 108 s for a pose nothing used)
+    measured = [k for k in range(len(passes)) if top_measured(k)] if fast("sizeskip") else []
+    for k in measured:
+        pose_for_size(k, passes[k])
+    if not preps:
+        for k, p in enumerate(passes):
+            if k not in measured:
+                pose_for_size(k, p)
+    elif len(measured) < len(passes):
+        log.info(f"(size) not posed for the size: {[p.name for k, p in enumerate(passes) if k not in measured]} "
+                 f"(top face not measured; {[passes[k].name for k in measured]} measured theirs)")
     if not preps:
         raise FlawmapError("DEVICE_NOT_FOUND", "no pass could be posed with a plate model")
     # passes whose top face had no texture to measure (black glass) see the glass outline all round, not
@@ -939,7 +1019,8 @@ def estimate_device(passes: list[PassInput] | PassInput, board: BoardSpec, keyfr
         log.info(f"(size) joint fits: plate x {sL:.4f} long, x {sW:.4f} wide, x {sT:.3f} thick -> start "
                  f"{spec_fit.length:.2f} x {spec_fit.width:.2f} x {spec_fit.thickness:.2f} mm")
     measured_top = any(pl.top_height and 2.0 < pl.top_height < 15.0 for pl in known)
-    spec, _, fit = fit_dimensions_multi(spec_fit, data, log=lambda m: log.info(f"(size){m}"), thickness_measured=measured_top)
+    with times("pre_size_fit"):
+        spec, _, fit = fit_dimensions_multi(spec_fit, data, log=lambda m: log.info(f"(size){m}"), thickness_measured=measured_top)
     L, W, T = fit["size_mm"]
     hit = identify(L, W, tol_mm)
     rec = {"size_mm": [round(L, 2), round(W, 2), round(T, 2)], "corner_radius": fit["corner_radius"],
@@ -994,11 +1075,12 @@ def measure_pass_plate(p: PassInput, n_views: int = 60, size: tuple | None = Non
 
 def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_cfg: dict | None = None,
             stages: _Stages | None = None, t_start: float | None = None, meta: dict | None = None,
-            anchor: str = "cad", sharp_views: bool = False, decompose: bool = True) -> dict:
+            anchor: str = "cad", sharp_views: bool = False, decompose: bool = True, timing_pre: dict | None = None) -> dict:
     """The steps shared by every input: colour samples, coverage, texture, detection, evidence, bundle.
     ``sharp_views``: statistics and detection from each chart's sharpest views (``prefer_sharp_views``).
     ``decompose``: surface colour and reflections from every frame (``texture.decompose``) for the
-    passes with ARKit poses; the bundle's texture is then the shading-flattened surface colour."""
+    passes with ARKit poses; the bundle's texture is then the shading-flattened surface colour.
+    ``timing_pre``: seconds of the steps before this one (``run``), written to run.json only."""
     out = Path(out)
     (out / "bundle" / "evidence").mkdir(parents=True, exist_ok=True)
     (out / "bundle" / "spin").mkdir(parents=True, exist_ok=True)
@@ -1034,7 +1116,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
     for cm in maps.values():
         compute_stats(cm)
     cov = coverage(maps, model, geoms)
-    advice = coverage_advice(maps, model, cov)
+    advice = coverage_advice(maps, model, cov) + framing_advice(prepared, model)     # framing goes into each pass's report
     report["timing_s"]["maps"] = round(time.time() - t0, 1)
     # --- surface colour and reflections from every frame (plan D)
     stages.at("texture")
@@ -1067,9 +1149,12 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
         fm, dec = maps["frame"], decomp["frame"]
         got = dec.n_bins > 0
         fm.stats["med_lab"] = np.where(got[:, None], lab_of(dec.diffuse), fm.stats["med_lab"]).astype(np.float32)
-    regions, scores = detect_all(maps, model, detect_cfg)
-    design_regions, design_records, rarity_maps = [], {}, {}
     face_mv = [c for c in ("screen", "back") if c in decomp and c in maps]
+    # the faces with a decomposition get the multi-view detector below and their detect_all regions were
+    # dropped, so they are not run there (2026-11-26; detect_all treats each chart on its own)
+    det_maps = {c: cm for c, cm in maps.items() if c not in face_mv} if fast("detectskip") else maps
+    regions, scores = detect_all(det_maps, model, detect_cfg)
+    design_regions, design_records, rarity_maps = [], {}, {}
     if face_mv:
         # faces with a decomposition: the multi-view detector (surface marks, fixed glints, design elements)
         from .detect.multiview import multiview_regions
@@ -1093,6 +1178,15 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
         report["suppressed_symmetric"] = dropped
         regions, dropped = drop_border_lines(regions, maps, model)
         report["suppressed_border"] = dropped
+    if anchor == "mesh":
+        # the capture's own shape (shape.mesh_run, prototype): no symmetric outline or straight sides to
+        # suppress along, and the band of a free-form shape is not one material all round
+        # (detect.appearance.frame_anomaly), so as for plates its regions are not reported
+        n_frame = sum(r.chart == "frame" for r in regions)
+        regions = [r for r in regions if r.chart != "frame"]
+        report["processing"]["frame_checked"] = False
+        report["frame_regions_not_reported"] = n_frame
+    if anchor == "template":
         # the frame band of a plate fitted to a top-down video is seen at grazing angles, and the
         # buttons and ports of an unknown model are not masked: on 8 uCO3D phones (2026-11-16) it gave
         # 6-52 "chips" per phone, clean ones included. Not reported for plates.
@@ -1100,8 +1194,8 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
         regions = [r for r in regions if r.chart != "frame"]
         report["processing"]["frame_checked"] = False
         report["frame_regions_not_reported"] = n_frame
-    S = np.concatenate([pp.outline_S for pp in prepared]) if prepared and anchor != "template" else np.zeros(0)
-    R = np.concatenate([pp.outline_R for pp in prepared]) if prepared and anchor != "template" else np.zeros(0)
+    S = np.concatenate([pp.outline_S for pp in prepared]) if prepared and anchor not in ("template", "mesh") else np.zeros(0)
+    R = np.concatenate([pp.outline_R for pp in prepared]) if prepared and anchor not in ("template", "mesh") else np.zeros(0)
     prof = outline_profile(model, S, R) if len(S) else None
     dents = outline_dents(prof) if prof is not None else []
     if dents and "frame" in maps:
@@ -1114,6 +1208,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
     stages.at("evidence")
     defects, region_texels = [], {}
     bdir = out / "bundle"
+    ev_frames = evidence_frames(regions, decomp, pfs) if (fast("evidence1") and decomp and pfs) else None
     for r in sorted(regions, key=lambda r: -r.score):
         cm = maps[r.chart]
         vs = view_scores(cm, r.texels, np.eye(4), Tcad_all, sharp_all)
@@ -1145,7 +1240,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
                        "score": round(vsc.score, 4), **boxes})
         zoom = None
         if r.chart in decomp and pfs:
-            sharp_ev, zoom = sharpest_evidence(did, r, cm, decomp[r.chart], pfs, albedo.get(r.chart), model, bdir)
+            sharp_ev, zoom = sharpest_evidence(did, r, cm, decomp[r.chart], pfs, albedo.get(r.chart), model, bdir, frames=ev_frames)
             ev = sharp_ev + ev[: max(0, 3 - len(sharp_ev))] if sharp_ev else ev
         channels = {"appearance": round(float(r.extra.get("appearance_score", r.score if kind != "dent" else 0.0)), 2)}
         if r.chart in rarity_maps:
@@ -1164,6 +1259,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
             **({"zoom": zoom} if zoom else {}),
             **({"detector": {"channel": r.extra.get("channel"), "signals": r.extra.get("channels")}} if r.extra.get("channel") else {})})
         region_texels[did] = r.texels
+    ev_frames = None
     # --- bundle
     stages.at("bundle")
     design_list = []
@@ -1212,7 +1308,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
                          "idmap": "idmap.png", **({"specular": "specular.png", "roughness": "roughness.png"} if decomp else {}),
                          **({"design": "design.png"} if design_regions else {})},
                "design": design_list,
-               "atlas": {"width": B.ATLAS_W, "height": B.ATLAS_H}}
+               "atlas": {"width": B.ATLAS_W, "height": B.ATLAS_H, "charts": {k: list(v) for k, v in B.atlas_layout(model).items()}}}
     write_json(bdir / "defects.json", payload)
     stages.done()
     report["coverage"] = cov
@@ -1220,6 +1316,8 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
 
     report["defects"] = [{k: d[k] for k in ("id", "type", "part", "score", "confidence", "persistence", "unwrap", "size", "location_ko")} for d in defects]
     report["timing_s"].update({f"stage_{k}": v for k, v in stages.timing.items()})
+    report["timing_s"].update(timing_pre or {})
+    report["timing_s"].update({f"prepare.{pp.name}": pp.report.get("seconds") for pp in prepared})
     report["timing_s"]["total"] = round(time.time() - t_start, 1)
     write_json(out / "run.json", report)
     log.info(f"{len(defects)} defects; coverage {cov['overall']:.1%}; total {report['timing_s']['total']:.0f}s -> {bdir}")
@@ -1252,11 +1350,13 @@ def face_rarity_maps(albedo: dict, maps: dict, charts: list[str], out: Path) -> 
     return res
 
 
-def sharpest_evidence(did: int, r, cm, dec, pfs: list, albedo_img, model, bdir: Path, n: int = 2) -> tuple[list[dict], dict | None]:
+def sharpest_evidence(did: int, r, cm, dec, pfs: list, albedo_img, model, bdir: Path, n: int = 2,
+                      frames: dict | None = None) -> tuple[list[dict], dict | None]:
     """Evidence from the frames of the whole video that saw the defect finest (one per direction bin,
     ``evidence.select.best_slots``), and a 0.05 mm zoom patch from the finest of them
-    (``evidence.select.zoom_patch``, faces only). Frames are decoded here; a pass whose frames were
-    undistorted is left to the keyframe evidence."""
+    (``evidence.select.zoom_patch``, faces only). Frames are decoded here, or taken from ``frames``
+    ((pass, frame) -> image, ``evidence_frames``); a pass whose frames were undistorted is left to the
+    keyframe evidence."""
     from .evidence.select import best_slots, zoom_patch
 
     picks = best_slots(dec, r.texels, n)
@@ -1269,7 +1369,11 @@ def sharpest_evidence(did: int, r, cm, dec, pfs: list, albedo_img, model, bdir: 
         if pf.undist != "none":
             continue
         want = {fi: (res, b) for fi, res, b in items}
-        for fi, img in iter_frames(pf.video, sorted(want)):
+        if frames is not None and all((pi, fi) in frames for fi in want):
+            source = ((fi, frames[(pi, fi)]) for fi in sorted(want))
+        else:
+            source = iter_frames(pf.video, sorted(want))
+        for fi, img in source:
             res, b = want[fi]
             cam = pf.cap.camera(fi)
             T_cad_cam = inv_T(pf.T_world_cad) @ pf.T_world_cam[fi]
@@ -1289,6 +1393,28 @@ def sharpest_evidence(did: int, r, cm, dec, pfs: list, albedo_img, model, bdir: 
                             "time_s": round(t_s, 2), "frame_res_mm": round(res, 3)}
     ev.sort(key=lambda e: e["res_mm"])
     return ev, zoom
+
+
+def evidence_frames(regions: list, decomp: dict, pfs: list, n: int = 2, max_frames: int = 160) -> dict | None:
+    """The frames ``sharpest_evidence`` will read for all ``regions``, decoded in one pass through each
+    recording ((pass, frame) -> RGB), instead of one decode from the start of the video per defect
+    (2026-11-26; the same frames, so the same evidence). None when there would be more than
+    ``max_frames`` of them (memory; each is 8 MB at 1920x1440): the defects then decode their own."""
+    from .evidence.select import best_slots
+
+    need: dict[int, set] = {}
+    for r in regions:
+        if r.chart in decomp:
+            for pi, fi, _, _ in best_slots(decomp[r.chart], r.texels, n):
+                if pfs[pi].undist == "none":
+                    need.setdefault(pi, set()).add(int(fi))
+    if sum(len(v) for v in need.values()) > max_frames:
+        return None
+    out = {}
+    for pi, fis in need.items():
+        for fi, img in iter_frames(pfs[pi].video, sorted(fis)):
+            out[(pi, fi)] = img
+    return out
 
 
 def write_spin(bdir: Path, maps, defects, region_texels, frames, cams, Tcad, info, width: int = 1280, per_band: int = 60) -> dict:

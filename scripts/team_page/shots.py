@@ -50,7 +50,7 @@ async def main(site: Path, out: Path, only: list[str]) -> None:
                 await pg.wait_for_timeout(2500)
                 states = await pg.eval_on_selector_all(".mat .state", "els => els.map(e => e.hidden ? 'ok' : e.textContent)")
                 tag = f"{scheme}_{vw}_{ex}"
-                bench = await pg.query_selector("section[aria-label='세 모델 비교']")
+                bench = await pg.query_selector("section[aria-label='세 패널 비교']")
                 await bench.screenshot(path=str(out / f"{tag}_oblique.png"))
                 if vw >= 800 and scheme == "light":
                     for view in ("top", "side", "flip"):
@@ -58,8 +58,33 @@ async def main(site: Path, out: Path, only: list[str]) -> None:
                         await pg.wait_for_timeout(2500)
                         await bench.screenshot(path=str(out / f"{tag}_{view}.png"))
                     await pg.click("[data-view='oblique']")
+                    # the defect marks on, from the front of the main face
+                    await pg.click("[data-view='top']")
+                    await pg.click("#marks")
+                    await pg.wait_for_timeout(2000)
+                    await bench.screenshot(path=str(out / f"{tag}_marks.png"))
+                    await pg.click("#marks")
+                    await pg.click("[data-view='oblique']")
+                    # every other variant of a switched panel (11-26 mesh prototype), then back
+                    for cap in await pg.query_selector_all(".cap"):
+                        btns = await cap.query_selector_all(".variants .btn")
+                        if len(btns) < 2:
+                            continue
+                        pressed = [await x.get_attribute("aria-pressed") for x in btns]
+                        first = pressed.index("true") if "true" in pressed else 0
+                        for i in range(len(btns)):
+                            if i == first:
+                                continue
+                            await (await cap.query_selector_all(".variants .btn"))[i].click()
+                            await pg.wait_for_timeout(6000)
+                            await pg.click("[data-view='side']")
+                            await pg.wait_for_timeout(2000)
+                            await bench.screenshot(path=str(out / f"{tag}_variant{i}_side.png"))
+                            await pg.click("[data-view='oblique']")
+                        await (await cap.query_selector_all(".variants .btn"))[first].click()
+                        await pg.wait_for_timeout(6000)
                     # a drag on the middle panel: all three turn
-                    box = await (await pg.query_selector("#panel-fail canvas")).bounding_box()
+                    box = await (await pg.query_selector("#panel-2 canvas")).bounding_box()
                     cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
                     await pg.mouse.move(cx, cy)
                     await pg.mouse.down()

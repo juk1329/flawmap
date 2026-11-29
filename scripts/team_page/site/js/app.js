@@ -1,8 +1,13 @@
-// flawmap 모델링 비교: one example capture, three models of it on three mats that turn together.
-//   기존 (C0): the service's model before: the inspection texture on the fitted plate, a synthetic room's light
-//   안 된 방법 (C5a): plain 3D Gaussian splatting of the whole frame (cut to a box around the device)
-//   최종 (C7 5라운드): the measured reflection map plus the real frames' residuals (web/recon/mesh_hybrid.js)
-// Every model is in the device frame (metres; +z out of the screen), so one camera serves all three.
+// flawmap 모델링 비교: one example capture, three panels of models of it that turn together.
+//   11-20 team examples (DEFAULT_PANELS):
+//     기존 (C0): the service's model before: the inspection texture on the fitted plate, a synthetic room's light
+//     안 된 방법 (C5a): plain 3D Gaussian splatting of the whole frame (cut to a box around the device)
+//     최종 (C7 5라운드): the measured reflection map plus the real frames' residuals (web/recon/mesh_hybrid.js)
+//   11-26 new objects: panels listed in examples.json (``panels``; a panel with ``variants`` gets switch
+//     buttons under it): the plate path's inspection surface and realistic view, the CLI mesh prototype,
+//     and the realistic view of the code before and after the speed work.
+// Every model is in its example's device frame (metres; +z out of the screen; the mesh prototype was moved
+// into the plate run's frame by scripts/team_page/build.py), so one camera serves all three.
 // three.js comes from the CDN's module builds (no import map: the page may be wrapped after other scripts).
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.180.0/+esm';
 import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/controls/OrbitControls.js/+esm';
@@ -32,6 +37,19 @@ const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const DATA = './data/';
 const FACE_KO = { back: '뒷면', screen: '화면' };
 
+// the 11-20 examples' three panels (their data: ex.files, ex.faces, ex.pins)
+const DEFAULT_PANELS = (ex) => [
+  { kind: 'surface', tone: 'old', chip: '기존', title: '기존 (C0)',
+    text: '검사용 텍스처를 촬영본에서 잰 판 모델에 입히고, 가짜 방 조명으로 비췄습니다. 하자를 판단하는 표면은 정확하지만 무광 판처럼 보입니다.',
+    files: ex.files, pins: ex.pins },
+  { kind: 'splats', tone: 'fail', chip: '안 된 방법', title: '안 된 방법: 가우시안 스플래팅 (C5a)',
+    text: '영상 전체로 3D 가우시안 수십만 개를 학습했습니다. 찍은 방향에서는 사진 같지만, 돌리면 떠다니는 점과 번진 면이 드러납니다. 기기 주변 상자만 잘라 실었습니다.',
+    faces: ex.faces },
+  { kind: 'c7', tone: 'final', chip: '최종', title: '최종: C7 5라운드',
+    text: '같은 녹화에서 잰 방의 반사 지도로 광택을 그리고, 찍은 방향 가까이에서는 실제 프레임의 세부를 더합니다. 돌려도 튀거나 깨지지 않게 다듬었습니다.',
+    faces: ex.faces, files: { model: ex.files.model, overlay: ex.files.overlay }, pins: ex.pins },
+];
+
 // ------------------------------------------------------------------ the shared camera
 const bench = $('bench');
 const camera = new THREE.PerspectiveCamera(30, 4 / 3, 0.005, 20);
@@ -40,37 +58,42 @@ controls.enableDamping = !reduce;
 controls.dampingFactor = 0.1;
 controls.enablePan = false;
 controls.rotateSpeed = 0.8;
-// on a phone the panels stack: a vertical swipe scrolls the page, a sideways drag turns the models
-const narrow = matchMedia('(max-width: 900px)');
-const setTouch = () => { bench.style.touchAction = narrow.matches ? 'pan-y' : 'none'; };
-setTouch();
-narrow.addEventListener('change', setTouch);
+// The bench holds the mats and their captions. A drag on a mat turns the models (on a phone, where the
+// panels stack, a vertical swipe still scrolls: the mats' touch-action is in the page's CSS); the captions
+// scroll the page and take clicks and wheel turns as usual. OrbitControls sets touch-action none on its
+// element, so the bench gets pan-y back here.
+bench.style.touchAction = 'pan-y';
+for (const c of bench.querySelectorAll('.cap')) {
+  for (const ev of ['pointerdown', 'wheel', 'contextmenu']) c.addEventListener(ev, (e) => e.stopPropagation(), { passive: true });
+}
 let dirtyUntil = 0;
 const markDirty = (ms = 150) => { dirtyUntil = Math.max(dirtyUntil, performance.now() + ms); };
 controls.addEventListener('change', () => markDirty(250));
 
 // ------------------------------------------------------------------ panels
-function makePanel(key) {
-  const el = $(`panel-${key}`);
+function makePanel(n) {
+  const el = $(`panel-${n}`);
   const canvas = el.querySelector('canvas');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  const p = { key, el, canvas, renderer, state: el.querySelector('.state') };
+  const p = { n, el, canvas, renderer, state: el.querySelector('.state'), chip: el.querySelector('.chip-t'), cap: $(`cap-${n}`),
+    choices: [], pick: 0 };
   p.load = newLoad(p);
   return p;
 }
-const panels = { old: makePanel('old'), fail: makePanel('fail'), final: makePanel('final') };
+const panels = [makePanel(1), makePanel(2), makePanel(3)];
 
-// One load of one panel: its own scene, parts and blob addresses. A load that an example switch has
-// overtaken keeps adding to its own scene, never to the new one, and is thrown away when it ends.
+// One load of one panel: its own scene, parts, defect marks and blob addresses. A load that another
+// example or variant has overtaken keeps adding to its own scene, never to the new one, and is thrown
+// away when it ends.
 function newLoad(p) {
-  return { scene: new THREE.Scene(), parts: [], urls: [], renderer: p.renderer };
+  return { scene: new THREE.Scene(), parts: [], marks: [], urls: [], renderer: p.renderer };
 }
 function dropLoad(l) {
   for (const x of l.parts) { try { x.dispose?.(); } catch { /* already gone */ } }
   for (const u of l.urls) URL.revokeObjectURL(u);
-  l.parts = []; l.urls = [];
+  l.parts = []; l.marks = []; l.urls = [];
 }
 
 const gltfCache = new Map();
@@ -90,8 +113,59 @@ function loadTex(url, srgb = true) {
   }, undefined, rej));
 }
 
-// 기존: the result viewer's material and lights before the realistic view (web/viewer.js)
-async function loadOld(l, ex, base) {
+// ------------------------------------------------------------------ defect marks ("하자 표시")
+let showMarks = false;
+// the bundle's defect outlines in the model's atlas, laid over the model's own surface
+async function addOverlay(l, mesh, spec, base) {
+  if (!spec.files?.overlay || !mesh) return;
+  const map = await loadTex(base + spec.files.overlay);
+  const m = new THREE.Mesh(mesh.geometry, new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4, side: THREE.DoubleSide }));
+  m.position.copy(mesh.position); m.quaternion.copy(mesh.quaternion); m.scale.copy(mesh.scale);
+  m.renderOrder = 2;
+  m.visible = showMarks;
+  l.scene.add(m);
+  l.marks.push(m);
+  l.parts.push({ dispose() { m.material.dispose(); map.dispose(); } });
+}
+// a dot at each defect's centre, the same size at any zoom, hidden behind the device
+let dotTex = null;
+function dotTexture() {
+  if (dotTex) return dotTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const pin = getComputedStyle(document.documentElement).getPropertyValue('--pin').trim() || '#d92d20';
+  g.fillStyle = '#ffffff'; g.beginPath(); g.arc(32, 32, 30, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = pin; g.beginPath(); g.arc(32, 32, 21, 0, 2 * Math.PI); g.fill();
+  dotTex = new THREE.CanvasTexture(c);
+  dotTex.colorSpace = THREE.SRGBColorSpace;
+  return dotTex;
+}
+function addPins(l, spec) {
+  if (!spec.pins?.length) return;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(spec.pins.flat(), 3));
+  const mat = new THREE.PointsMaterial({ map: dotTexture(), size: 11, sizeAttenuation: false, transparent: true, depthWrite: false, alphaTest: 0.2 });
+  const pts = new THREE.Points(g, mat);
+  pts.renderOrder = 3;
+  pts.visible = showMarks;
+  l.scene.add(pts);
+  l.marks.push(pts);
+  l.parts.push({ dispose() { g.dispose(); mat.dispose(); } });
+}
+const marksBtn = $('marks');
+marksBtn.addEventListener('click', () => {
+  showMarks = !showMarks;
+  marksBtn.setAttribute('aria-pressed', String(showMarks));
+  for (const p of panels) for (const m of p.load.marks) m.visible = showMarks;
+  markDirty(300);
+});
+
+// ------------------------------------------------------------------ what a panel can show
+// the inspection surface (the plate, or the mesh prototype): the result viewer's material and lights
+// before the realistic view (web/viewer.js)
+async function loadSurface(l, spec, base) {
   const pmrem = new THREE.PMREMGenerator(l.renderer);
   const env = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
   l.parts.push({ dispose() { env.dispose(); pmrem.dispose(); } });
@@ -99,21 +173,23 @@ async function loadOld(l, ex, base) {
   l.scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa0a8, 0.7));
   const head = new THREE.DirectionalLight(0xffffff, 0.9);
   l.scene.add(head);
-  const [root, tex, rough] = await Promise.all([loadGltf(base + ex.files.model), loadTex(base + ex.files.texture),
-    ex.files.roughness ? loadTex(base + ex.files.roughness, false).catch(() => null) : Promise.resolve(null)]);
+  const f = spec.files;
+  const [root, tex, rough] = await Promise.all([loadGltf(base + f.model), loadTex(base + f.texture),
+    f.roughness ? loadTex(base + f.roughness, false).catch(() => null) : Promise.resolve(null)]);
   const mesh = firstMesh(root);
   mesh.material = new THREE.MeshStandardMaterial({ map: tex, roughness: rough ? 1.0 : 0.55, roughnessMap: rough, metalness: 0,
     envMapIntensity: 0.9, side: THREE.DoubleSide });
   l.scene.add(mesh);
   l.parts.push({ update(cam) { head.position.copy(cam.position); },
     dispose() { mesh.material.dispose(); tex.dispose(); rough?.dispose(); } });
+  await addOverlay(l, mesh, spec, base);
 }
 
-// 안 된 방법: one splat model per recording (gs_lite.js). A recording of the back has the floor where the
-// screen is (and the other way round), so with two recordings each is drawn from its own face's side.
+// plain Gaussian splatting: one splat model per recording (gs_lite.js). A recording of the back has the
+// floor where the screen is (and the other way round), so with two recordings each is drawn from its own face's side.
 const FACE_N = { screen: 1, back: -1 };   // the face's outward normal along the device z
-async function loadFail(l, ex, base) {
-  const faces = ex.faces.filter((f) => f.gs);
+async function loadSplats(l, spec, base) {
+  const faces = (spec.faces || []).filter((f) => f.gs);
   if (!faces.length) throw new Error('이 예시의 가우시안 결과가 없습니다');
   const only = faces.length > 1;
   await Promise.all(faces.map(async (f) => {
@@ -130,11 +206,12 @@ async function loadFail(l, ex, base) {
   }));
 }
 
-// 최종: one C7 layer per filmed face; a second face's layer draws its own face only, over the first
+// the realistic view (C7): one layer per filmed face; a second face's layer draws its own face only, over the first
 let hybrid = null;
-async function loadFinal(l, ex, base) {
+async function loadC7(l, spec, base) {
   hybrid = hybrid || await import('./recon/mesh_hybrid.js');
-  for (const [k, f] of ex.faces.entries()) {
+  let first = null;
+  for (const [k, f] of spec.faces.entries()) {
     const dir = base + f.c7.replace(/[^/]*$/, '');
     const man = await (await fetch(base + f.c7)).json();
     if (man.ulr?.pack) {
@@ -145,36 +222,67 @@ async function loadFinal(l, ex, base) {
         l.urls.push(v.url);
       }
     }
-    l.parts.push(await hybrid.create({ base: dir, manifest: man, scene: l.scene, onlyFace: k > 0, depthBias: k > 0 ? 1 : 0,
-      onLoad: () => markDirty(250) }));
+    const part = await hybrid.create({ base: dir, manifest: man, scene: l.scene, onlyFace: k > 0, depthBias: k > 0 ? 1 : 0,
+      onLoad: () => markDirty(250) });
+    l.parts.push(part);
+    first = first || part.mesh;
+  }
+  await addOverlay(l, first, spec, base);
+}
+
+const LOADERS = { surface: loadSurface, splats: loadSplats, c7: loadC7 };
+let current = null;
+
+async function loadPanel(p, ex) {
+  const spec = p.choices[p.pick];
+  p.el.className = `mat tone-${spec.tone}`;
+  p.chip.textContent = spec.chip;
+  p.canvas.setAttribute('aria-label', spec.title);
+  dropLoad(p.load);
+  const l = newLoad(p);
+  p.load = l;
+  p.state.hidden = false;
+  p.state.textContent = '불러오는 중…';
+  try {
+    const base = `${DATA}${ex.id}/`;
+    await LOADERS[spec.kind](l, spec, base);
+    if (spec.kind !== 'splats') addPins(l, spec);
+    if (p.load === l) p.state.hidden = true;
+  } catch (e) {
+    if (p.load === l) p.state.textContent = `불러오지 못했습니다: ${e?.message || e}`;
+  }
+  if (p.load !== l) dropLoad(l);       // overtaken by another example or variant while loading
+  markDirty(600);
+}
+
+function renderCap(p) {
+  const spec = p.choices[p.pick];
+  const sw = p.choices.length > 1
+    ? `<div class="variants" role="group" aria-label="${esc(spec.chip)} 고르기">${p.choices.map((c, i) =>
+      `<button type="button" class="btn small" data-i="${i}" aria-pressed="${i === p.pick}">${esc(c.variant)}</button>`).join('')}</div>`
+    : '';
+  p.cap.innerHTML = `<p><span class="dot tone-${spec.tone}" aria-hidden="true"></span><b>${esc(spec.title)}.</b> ${esc(spec.text)}</p>${sw}`;
+  for (const b of p.cap.querySelectorAll('.variants .btn')) {
+    b.addEventListener('click', () => {
+      if (+b.dataset.i === p.pick) return;
+      p.pick = +b.dataset.i;
+      renderCap(p);
+      loadPanel(p, current);
+    });
   }
 }
 
-const LOADERS = { old: loadOld, fail: loadFail, final: loadFinal };
-let token = 0;
-let current = null;
-
 async function showExample(ex) {
-  const my = ++token;
   current = ex;
   renderNotes(ex);
   aimCamera(ex, 'oblique');
-  const base = `${DATA}${ex.id}/`;
-  await Promise.all(Object.values(panels).map(async (p) => {
-    dropLoad(p.load);
-    const l = newLoad(p);
-    p.load = l;
-    p.state.hidden = false;
-    p.state.textContent = '불러오는 중…';
-    try {
-      await LOADERS[p.key](l, ex, base);
-      if (p.load === l) p.state.hidden = true;
-    } catch (e) {
-      if (p.load === l) p.state.textContent = `불러오지 못했습니다: ${e?.message || e}`;
-    }
-    if (p.load !== l) dropLoad(l);       // overtaken by another example while loading
-    markDirty(600);
-  }));
+  const specs = ex.panels || DEFAULT_PANELS(ex);
+  panels.forEach((p, i) => {
+    p.choices = specs[i].variants || [specs[i]];
+    p.pick = Math.min(specs[i].pick || 0, p.choices.length - 1);
+    renderCap(p);
+  });
+  await Promise.all(panels.map((p) => loadPanel(p, ex)));
 }
 
 // ------------------------------------------------------------------ views
@@ -239,38 +347,61 @@ function renderNotes(ex) {
   $('exTitle').textContent = ex.title;
   $('exKind').textContent = `${ex.kind} · ${ex.device}`;
   $('exLook').textContent = ex.look;
-  const rows = [
+  const rows = ex.facts || [
     ['놓인 상태', ex.place],
     ['잰 크기', `${ex.size_mm[0]} × ${ex.size_mm[1]} × ${ex.size_mm[2]} mm`],
     ['찾은 하자', `${ex.defects}곳 (검수 결과, 세 모델과 무관)`],
   ];
   $('exFacts').innerHTML = rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
-  $('exFaces').innerHTML = ex.faces.map((f) => {
-    const c = f.choice || {};
-    const sep = c.min_view_sep_deg ? `거의 같은 방향의 사진을 3° 간격으로 줄임 (모든 사진으로는 회전 튐 ${c.turn_jump_every_view}배)` : `사진 ${f.active || f.views}장 모두 사용 (회전 튐 ${c.turn_jump_every_view}배)`;
-    const val = f.frames?.val ? `검증 프레임 ${f.frames.val}장으로 고름` : '녹화가 짧아 검증 구간이 없어 기본값';
-    return `<li><b>${esc(FACE_KO[f.face] || f.face)}</b>: 학습 프레임 ${f.frames?.train ?? '?'}장, ${sep}.
-      설정 fade ${(c.fade_deg || []).join('–')}°, β ${c.beta} (${val}).${f.gs ? ` 가우시안 ${f.gs.splats.toLocaleString()}개 (학습된 ${f.gs.splats_trained.toLocaleString()}개 중 기기 주변).` : ''}</li>`;
-  }).join('');
+  $('exFaces').innerHTML = ex.items
+    ? ex.items.map(([k, v]) => `<li><b>${esc(k)}</b>: ${esc(v)}</li>`).join('')
+    : ex.faces.map((f) => {
+      const c = f.choice || {};
+      const sep = c.min_view_sep_deg ? `거의 같은 방향의 사진을 3° 간격으로 줄임 (모든 사진으로는 회전 튐 ${c.turn_jump_every_view}배)` : `사진 ${f.active || f.views}장 모두 사용 (회전 튐 ${c.turn_jump_every_view}배)`;
+      const val = f.frames?.val ? `검증 프레임 ${f.frames.val}장으로 고름` : '녹화가 짧아 검증 구간이 없어 기본값';
+      return `<li><b>${esc(FACE_KO[f.face] || f.face)}</b>: 학습 프레임 ${f.frames?.train ?? '?'}장, ${sep}.
+        설정 fade ${(c.fade_deg || []).join('–')}°, β ${c.beta} (${val}).${f.gs ? ` 가우시안 ${f.gs.splats.toLocaleString()}개 (학습된 ${f.gs.splats_trained.toLocaleString()}개 중 기기 주변).` : ''}</li>`;
+    }).join('');
 }
 
-// ------------------------------------------------------------------ example picker
-function renderPicker(list) {
+// ------------------------------------------------------------------ example picker (and #name links)
+const hashName = (ex) => ex.id.replace(/_/g, '-');
+let list = [];
+function renderPicker() {
   const nav = $('picker');
-  nav.innerHTML = list.map((ex, i) => `<button type="button" class="pick" data-i="${i}" aria-pressed="false">
-      <span class="pick-t">${esc(ex.title)}</span><span class="pick-k">${esc(ex.kind)}</span></button>`).join('');
+  const groups = [];
+  for (const [i, ex] of list.entries()) {
+    const g = ex.group || '';
+    if (!groups.length || groups[groups.length - 1].name !== g) groups.push({ name: g, items: [] });
+    groups[groups.length - 1].items.push([i, ex]);
+  }
+  nav.innerHTML = groups.map((g) => `<div class="pick-group" role="group" aria-label="${esc(g.name || '예시')}">
+      ${g.name ? `<span class="pick-g">${esc(g.name)}</span>` : ''}
+      ${g.items.map(([i, ex]) => `<button type="button" class="pick" data-i="${i}" aria-pressed="false">
+        <span class="pick-t">${esc(ex.title)}</span><span class="pick-k">${esc(ex.kind)}</span></button>`).join('')}
+    </div>`).join('');
   for (const b of nav.querySelectorAll('.pick')) {
     b.addEventListener('click', () => {
-      for (const o of nav.querySelectorAll('.pick')) o.setAttribute('aria-pressed', String(o === b));
-      showExample(list[+b.dataset.i]);
+      const ex = list[+b.dataset.i];
+      if (location.hash.slice(1) !== hashName(ex)) {
+        try { location.hash = hashName(ex); } catch { /* the frame may refuse; the example still opens */ }
+      }
+      openExample(ex);
     });
   }
 }
+function openExample(ex) {
+  if (!ex || ex === current) return;
+  for (const o of document.querySelectorAll('.pick')) o.setAttribute('aria-pressed', String(list[+o.dataset.i] === ex));
+  showExample(ex);
+}
+const fromHash = () => list.find((ex) => hashName(ex) === location.hash.slice(1));
+addEventListener('hashchange', () => openExample(fromHash()));
 
 // ------------------------------------------------------------------ size and drawing
 function resize() {
   let aspect = 4 / 3;
-  for (const p of Object.values(panels)) {
+  for (const p of panels) {
     const r = p.canvas.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
     p.renderer.setSize(r.width, r.height, false);
@@ -289,7 +420,7 @@ function frame(now) {
   if (!visible || (!controls.autoRotate && now > dirtyUntil)) return;
   if (!lookMode) controls.update();
   camera.updateMatrixWorld();
-  for (const p of Object.values(panels)) {
+  for (const p of panels) {
     for (const x of p.load.parts) x.update?.(camera, p.renderer);
     p.renderer.render(p.load.scene, camera);
   }
@@ -298,10 +429,10 @@ requestAnimationFrame(frame);
 
 // ------------------------------------------------------------------ start
 try {
-  const list = await (await fetch(`${DATA}examples.json`)).json();
-  renderPicker(list);
+  list = await (await fetch(`${DATA}examples.json`)).json();
+  renderPicker();
   resize();
-  document.querySelector('.pick')?.click();
+  openExample(fromHash() || list[0]);
 } catch (e) {
-  for (const p of Object.values(panels)) { p.state.hidden = false; p.state.textContent = `예시 목록을 읽지 못했습니다: ${e?.message || e}`; }
+  for (const p of panels) { p.state.hidden = false; p.state.textContent = `예시 목록을 읽지 못했습니다: ${e?.message || e}`; }
 }

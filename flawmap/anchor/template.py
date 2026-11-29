@@ -337,10 +337,20 @@ def fit_dimensions_multi(spec: DeviceSpec, passes: list[dict], searches=(10.0, 6
 
 
 
-def model_of_run(rep: dict):
+def model_of_run(rep: dict, run_dir=None):
     """The device model a finished run used: the drawing-based one by its slug, or the plate the run
-    measured (``processing.device_estimate``) when no drawing matched."""
+    measured (``processing.device_estimate``) when no drawing matched, or the capture's own mesh
+    (``--shape mesh``, read from ``run_dir``)."""
     from .parametric import DeviceSpec, build_device_model
+
+    if rep.get("device") == "mesh":
+        from pathlib import Path
+
+        from ..shape import mesh_model
+
+        if run_dir is None:
+            raise ValueError("a mesh run's model is read from its folder: pass run_dir")
+        return mesh_model.load(Path(run_dir) / rep.get("processing", {}).get("mesh_model", "mesh_model.npz"))
 
     if rep.get("device") == "template":
         est = rep.get("processing", {}).get("device_estimate")
@@ -451,11 +461,11 @@ def mask_iou(model, T_world_cad: np.ndarray, cams: dict, T_world_cam: dict, mask
     scene = RaycastScene(model.mesh, None)
     vals = []
     for i, m in masks.items():
-        h = scene.cast(cams[i].scaled(scale), inv_T(T_world_cad) @ T_world_cam[i], step=1)
-        mm = cv2.resize(m.astype(np.uint8), (h.hit.shape[1], h.hit.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-        u = (h.hit | mm).sum()
+        hit = scene.cast_hit(cams[i].scaled(scale), inv_T(T_world_cad) @ T_world_cam[i], step=1)
+        mm = cv2.resize(m.astype(np.uint8), (hit.shape[1], hit.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        u = (hit | mm).sum()
         if u:
-            vals.append((h.hit & mm).sum() / u)
+            vals.append((hit & mm).sum() / u)
     return float(np.median(vals)) if vals else 0.0
 
 

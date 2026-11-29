@@ -22,6 +22,7 @@ from ..eval.heldout import Split
 from ..geometry.camera import Camera
 from ..geometry.transforms import inv_T
 from ..utils.logging import get_logger
+from ..utils.speed import fast
 
 log = get_logger("flawmap.recon")
 
@@ -165,6 +166,12 @@ class CaptureContext:
         """The full-resolution camera of frame ``i``."""
         return self.cap.camera(i)
 
+    def bundle_layout(self) -> dict:
+        """Where the run's bundle put each chart in ``texture.jpg`` (``export.bundle.layout_of_bundle``)."""
+        from ..export.bundle import layout_of_bundle
+
+        return layout_of_bundle(self.base_run / "bundle", self.model)
+
     def image(self, i: int) -> np.ndarray:
         """RGB uint8 frame at the working scale."""
         p = self._path(i)
@@ -177,25 +184,28 @@ class CaptureContext:
         return View(cam.K, self.T_cad_cam[i], cam.width, cam.height, frame=i, name=f"frame {i}")
 
     # ------------------------------------------------------------------ masks
-    def silhouette(self, view: View, grow_px: float = 0.0, visible: bool = True) -> np.ndarray:
+    def silhouette(self, view: View, grow_px: float = 0.0, visible: bool = True, hits=None) -> np.ndarray:
         """Where the fitted plate covers the image: the convex hull of its projected vertices (the
         plate is convex), optionally grown (> 0) or shrunk (< 0) by ``grow_px``. For a recorded frame
         and ``grow_px`` <= 0 (the device's own pixels: what candidates learn from and are scored on),
         what stands in front of the plate is taken out (``occluded``). A grown silhouette (the zone
-        outside of which nothing may be drawn) keeps it."""
+        outside of which nothing may be drawn) keeps it. ``hits``: the plate's ``PlateRaster.hits`` of
+        this view when the caller has them (passed on to ``occluded``)."""
         if self._sil_pts is None:
             v = np.asarray(self.model.mesh.vertices, float)
             self._sil_pts = v[np.random.default_rng(0).choice(len(v), min(len(v), 6000), replace=False)]
         m = plate_silhouette(self._sil_pts, view, grow_px)
         if visible and grow_px <= 0 and view.frame is not None:
-            m &= ~self.occluded(view.frame)
+            m &= ~self.occluded(view.frame, hits=hits)
         return m
 
-    def occluded(self, i: int) -> np.ndarray:
+    def occluded(self, i: int, hits=None) -> np.ndarray:
         """Working-scale mask of frame ``i`` where something is between the camera and the fitted plate:
         the LiDAR depth is more than OCC_MARGIN_MM nearer than the plate along the view axis (a stand's
         lip, a hand), opened against single noisy depth pixels and grown by 4 px. Nobody marks it (the
-        user's premise: stands are handled automatically). All False without depth. Cached in ctx/occ/."""
+        user's premise: stands are handled automatically). All False without depth. Cached in ctx/occ/.
+        ``hits``: ``PlateRaster(model).hits(view(i))`` when the caller cast it already (C1's face samples):
+        the same scene and view, so the same hits, and the frame is not cast a second time (2026-11-26)."""
         p = self.out / "ctx" / "occ" / f"{i:05d}.png"
         if p.exists():
             return cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0
@@ -203,11 +213,14 @@ class CaptureContext:
         occ = np.zeros((v.H, v.W), bool)
         d, c = self.depth(i)
         if d is not None:
-            if self._raster is None:
-                from .render import PlateRaster
+            if hits is not None and fast("c1hits"):
+                h = hits
+            else:
+                if self._raster is None:
+                    from .render import PlateRaster
 
-                self._raster = PlateRaster(self.model)
-            h = self._raster.hits(v)
+                    self._raster = PlateRaster(self.model)
+                h = self._raster.hits(v)
             T = np.asarray(v.T_cad_cam, float)
             zp = np.where(h.hit, np.einsum("hwk,k->hw", np.nan_to_num(h.point) - T[:3, 3], T[:3, 2]), np.inf)
             dd = cv2.resize(d, (v.W, v.H), interpolation=cv2.INTER_NEAREST)
@@ -314,10 +327,20 @@ class Uco3dContext(CaptureContext):
         return len(self.cap)
 
     def full_frames(self, frames: list[int], scale: float = 1.0, chunk: int = 24):
-        from ..io.uco3d import read_frames
+        from ..io.uco3d import iter_video_frames, read_frames
 
         seq = self.cap.seq
         frames = sorted(int(i) for i in frames)
+        vis = [seq.video_index(seq.frame_numbers[i]) for i in frames]
+        if fast("uco3dread") and all(a < b for a, b in zip(vis, vis[1:])):
+            # one pass through the video instead of one from the start per 24 frames; same images
+            back = {seq.frame_numbers[i]: i for i in frames}
+            for fn, img in iter_video_frames(seq, [seq.frame_numbers[i] for i in frames], undistorted=True):
+                if scale != 1.0:
+                    img = cv2.resize(img, (int(round(img.shape[1] * scale)), int(round(img.shape[0] * scale))),
+                                     interpolation=cv2.INTER_AREA)
+                yield back[fn], img
+            return
         for a in range(0, len(frames), chunk):
             part = frames[a:a + chunk]
             imgs = read_frames(seq, [seq.frame_numbers[i] for i in part], undistorted=True)
@@ -331,17 +354,35 @@ class Uco3dContext(CaptureContext):
     def depth(self, i: int):
         return None, None
 
-    def occluded(self, i: int) -> np.ndarray:
+    def occluded(self, i: int, hits=None) -> np.ndarray:
         p = self.out / "ctx" / "occ" / f"{i:05d}.png"
         if p.exists():
             return cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0
+        if fast("uco3dread") and not getattr(self, "_occ_pass_done", False):
+            # every frame of the split from one pass through the mask video (each frame used to decode
+            # it from the start: quadratic in the length); a frame it misses goes the old way below
+            self._occ_pass_done = True
+            self._occlusion_pass()
+            if p.exists():
+                return cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0
         from ..io.uco3d import read_frames
 
-        v = self.view(i)
-        occ = np.zeros((v.H, v.W), bool)
         seq = self.cap.seq
         try:
             m = read_frames(seq, [seq.frame_numbers[i]], undistorted=True, masks=True)[seq.frame_numbers[i]]
+        except Exception as e:      # no mask for this frame: nothing kept out
+            m = e
+        return self._occlusion_of(i, m)
+
+    def _occlusion_of(self, i: int, m) -> np.ndarray:
+        """Frame ``i``'s occlusion from its undistorted object mask ``m`` (full resolution; an exception
+        where it could not be read), written to the cache."""
+        p = self.out / "ctx" / "occ" / f"{i:05d}.png"
+        v = self.view(i)
+        occ = np.zeros((v.H, v.W), bool)
+        try:
+            if isinstance(m, Exception):
+                raise m
             m = cv2.resize(m.astype(np.uint8), (v.W, v.H), interpolation=cv2.INTER_NEAREST) > 0
             sil = self.silhouette(v, 0.0, visible=False)
             if sil.sum() and (m & sil).sum() >= 0.5 * sil.sum():
@@ -353,6 +394,23 @@ class Uco3dContext(CaptureContext):
         p.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(p), occ.astype(np.uint8) * 255)
         return occ
+
+    def _occlusion_pass(self) -> None:
+        """``_occlusion_of`` for every frame of the split from one pass through the mask video."""
+        from ..io.uco3d import iter_video_frames
+
+        seq = self.cap.seq
+        frames = sorted(set(self.train_frames) | set(self.test_frames) | set(self.val_frames))
+        back: dict[int, list[int]] = {}
+        for i in frames:
+            back.setdefault(seq.frame_numbers[i], []).append(i)
+        try:
+            for fn, m in iter_video_frames(seq, list(back), undistorted=True, masks=True):
+                for i in back[fn]:
+                    if not (self.out / "ctx" / "occ" / f"{i:05d}.png").exists():
+                        self._occlusion_of(i, m)
+        except Exception as e:      # the frames not done yet go one by one
+            log.warning(f"[{self.rec}] mask video pass stopped ({type(e).__name__}); remaining frames one by one")
 
     @classmethod
     def from_uco3d_run(cls, base_run: str | Path, out_root: str | Path, split: Split | None = None,

@@ -143,13 +143,18 @@ def scan(geom: ChartGeometry, T_world_cad: np.ndarray, cap, poses: dict[int, np.
 # ---------------------------------------------------------------------------- texture
 def _rectify(img: np.ndarray, geom: ChartGeometry, u: np.ndarray, v: np.ndarray) -> np.ndarray:
     """The frame resampled onto the full chart grid (float32 RGB), NaN where the texel is not valid."""
+    return _rectify_u8(img, geom, u, v).astype(np.float32)
+
+
+def _rectify_u8(img: np.ndarray, geom: ChartGeometry, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """``_rectify`` before the float conversion: for a uint8 frame the resampling is uint8, so keeping
+    it is lossless (texture.decompose keeps round 0's for round 1, 2026-11-26)."""
     rows, cols = geom.shape
     mu = np.full(rows * cols, -10.0, np.float32)
     mv = np.full(rows * cols, -10.0, np.float32)
     mu[geom.flat_index], mv[geom.flat_index] = u, v
-    out = cv2.remap(img, mu.reshape(rows, cols), mv.reshape(rows, cols), cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0).astype(np.float32)
-    return out
+    return cv2.remap(img, mu.reshape(rows, cols), mv.reshape(rows, cols), cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
+                     borderValue=0)
 
 
 def _grad_mag(g: np.ndarray) -> np.ndarray:

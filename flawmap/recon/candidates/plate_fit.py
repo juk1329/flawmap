@@ -33,12 +33,14 @@ Exposure is held constant (gauge; per-frame gains fitted on the device would swa
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
 
 from ...anchor.parametric import CHARTS
 from ...texture.photometric import to_code, to_linear
 from ...utils.logging import get_logger
+from ...utils.timing import STEPS
 from ..envmap import confidence, face_points, proxy_dirs, pull_push, support
 from ..render import PlateRaster
 
@@ -79,7 +81,7 @@ class FaceSamples:
         for k, i in enumerate(frames):
             v = ctx.view(i)
             h = raster.hits(v)
-            m = (h.chart == ci) & ctx.silhouette(v, -3.0)
+            m = (h.chart == ci) & ctx.silhouette(v, -3.0, hits=h)
             img = ctx.image(i)
             d = h.to_cam[m]
             n = h.normal[m]
@@ -90,8 +92,14 @@ class FaceSamples:
             ys.append(img[m])
             sats.append((img[m] >= 250).any(1))
             fid.append(np.full(m.sum(), k, np.int32))
-        self.uv, self.d, self.w = np.concatenate(uvs), np.concatenate(ds), np.concatenate(ws)
-        self.y, self.sat, self.fid = np.concatenate(ys), np.concatenate(sats), np.concatenate(fid)
+        # one array at a time, each list emptied as soon as it is joined: the same arrays with about two
+        # thirds of the peak memory (a 2,400-frame recording's 200 M pixels reached 21 GB, 2026-11-26)
+        self.uv = np.concatenate(uvs); uvs.clear()
+        self.d = np.concatenate(ds); ds.clear()
+        self.w = np.concatenate(ws); ws.clear()
+        self.y = np.concatenate(ys); ys.clear()
+        self.sat = np.concatenate(sats); sats.clear()
+        self.fid = np.concatenate(fid); fid.clear()
         self.n_frames = len(frames)
         log.info(f"[{ctx.rec}] face samples: {len(self.uv)} pixels from {len(frames)} frames")
 
@@ -216,6 +224,7 @@ class PlateAppearance:
         g = torch.Generator().manual_seed(seed)
         n = len(uv)
         losses = []
+        t_train = time.perf_counter()
         for step in range(steps):
             idx = torch.randint(0, n, (min(batch, n),), generator=g)
             f = fid[idx].to(dev).long()
@@ -231,8 +240,10 @@ class PlateAppearance:
             opt.step()
             if step % 500 == 0 or step == steps - 1:
                 losses.append(round(float(loss.item()), 5))
+        STEPS.add("c1_train", time.perf_counter() - t_train)
         if self.kind == "srm":
-            self.fill_env(samples)
+            with STEPS("c1_env"):
+                self.fill_env(samples)
         return losses
 
     def fill_env(self, samples: FaceSamples) -> dict:

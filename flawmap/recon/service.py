@@ -38,6 +38,8 @@ from pathlib import Path
 
 from ..eval.heldout import Split, block_split
 from ..utils.logging import get_logger
+from ..utils.speed import fast
+from ..utils.timing import STEPS
 
 log = get_logger("flawmap.realistic")
 
@@ -62,6 +64,109 @@ def _usable_pass(run_dir: Path, p: dict) -> bool:
     return (root / "rgb.mp4").exists() and (pdir / "poses.json").exists()
 
 
+# memory available (GB) before the faces are built side by side: one face of a long recording took up
+# to 21 GB (C1's samples of 200 M pixels, 2026-11-26), so two at once need room for both and the guard's 8 GB
+PARALLEL_MIN_GB = 40.0
+
+
+def _available_gb() -> float:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1e6
+    except OSError:
+        pass
+    return 0.0
+
+
+def _face_job(run_dir: str, k: int, p: dict, report=None) -> dict:
+    """One face of ``build_realistic``: C7 fitted on pass ``k``'s recording and exported to
+    ``bundle/real/<face>/``; its decoded frames removed afterwards. ``report(k, fraction)`` is told how far
+    it got. Returns ``{"face": record}`` or ``{"failed": record}``."""
+    from .candidates.c7_hybrid import C7Hybrid
+    from .context import context_for_pass
+
+    run_dir = Path(run_dir)
+    work, real = run_dir / "realistic", run_dir / "bundle" / REAL_DIR
+    face = p["face_up"]
+    report = report or (lambda _k, _f: None)
+    t1 = time.time()
+    STEPS.reset()
+    ctx = None
+    try:
+        report(k, 0.0)
+        with STEPS("frames"):
+            ctx = context_for_pass(run_dir, k, work)          # validation blocks: service_split
+            ctx.ensure_frames()
+        report(k, 0.15)
+        cand = C7Hybrid(ctx)
+        with STEPS("fit"):
+            fit = cand.run_fit()
+        report(k, 0.9)
+        web = real / face
+        if web.exists():
+            shutil.rmtree(web)
+        with STEPS("export"):
+            man = cand.export_web(web)
+        log.info(f"realistic view of the {face} ({ctx.rec}): {time.time() - t1:.0f} s, {man.get('web_mb')} MB")
+        return {"face": {"face": face, "pass": p["name"], "recording": ctx.rec, "manifest": f"{REAL_DIR}/{face}/manifest.json",
+                         "renderer": man["renderer"], "web_mb": man.get("web_mb"), "seconds": round(time.time() - t1, 1),
+                         "steps_s": STEPS.snapshot(),
+                         "choice": {k2: fit.get(k2) for k2 in ("fade_deg", "beta", "min_view_sep_deg", "turn_jump_every_view", "views")},
+                         "frames": {"train": len(ctx.train_frames), "val": len(ctx.val_frames)}}}
+    except Exception as e:      # the inspection result stands without it
+        log.warning(f"realistic view of the {face} failed: {type(e).__name__}: {e}")
+        return {"failed": {"face": face, "pass": p.get("name"), "error": f"{type(e).__name__}: {e}"[:300]}}
+    finally:
+        # the decoded frames go in any case (only this face's: another may be running beside it)
+        if ctx is not None:
+            shutil.rmtree(ctx.out / "ctx", ignore_errors=True)
+        elif not fast("parfaces"):
+            for c in work.glob("*/ctx"):
+                shutil.rmtree(c, ignore_errors=True)
+
+
+def _faces_in_parallel(run_dir: Path, passes: list, progress, workers: int) -> list[dict]:
+    """``_face_job`` for every pass in ``workers`` processes (spawned: CUDA is in use), results in the
+    passes' order; progress is the faces' mean fraction."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    ctx = mp.get_context("spawn")
+    with ctx.Manager() as mgr, ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
+        q = mgr.Queue()
+        futs = [ex.submit(_face_job, str(run_dir), k, p, _Reporter(q)) for k, p in passes]
+        frac = {k: 0.0 for k, _ in passes}
+        while True:
+            done = all(f.done() for f in futs)
+            while not q.empty():
+                k, f = q.get()
+                frac[k] = max(frac[k], f)
+            if progress is not None:
+                progress("realistic", min(1.0, sum(frac.values()) / len(frac)))
+            if done:
+                break
+            time.sleep(1.0)
+        out = []
+        for (k, p), f in zip(passes, futs):
+            try:
+                out.append(f.result())
+            except Exception as e:      # the worker itself died (memory guard, CUDA): this face has no view
+                log.warning(f"realistic view of the {p.get('face_up')} failed in its process: {type(e).__name__}: {e}")
+                out.append({"failed": {"face": p.get("face_up"), "pass": p.get("name"), "error": f"{type(e).__name__}: {e}"[:300]}})
+        return out
+
+
+class _Reporter:
+    """A picklable ``report(k, fraction)`` for the face processes (puts on a manager queue)."""
+
+    def __init__(self, q):
+        self.q = q
+
+    def __call__(self, k: int, frac: float) -> None:
+        self.q.put((k, float(frac)))
+
+
 def build_realistic(run_dir: str | Path, progress=None, keep_work: bool = False) -> dict:
     """Fit C7 for every pass of ``run_dir`` and add its files to the bundle; returns the index
     written to ``bundle/real/index.json`` (``faces``: one entry per face built). A pass that fails
@@ -76,41 +181,25 @@ def build_realistic(run_dir: str | Path, progress=None, keep_work: bool = False)
     passes = [(k, p) for k, p in enumerate(rep.get("passes", [])) if _usable_pass(run_dir, p)]
     faces, failed = [], []
     t0 = time.time()
-
-    def step(k: int, frac: float) -> None:
-        if progress is not None and passes:
-            progress("realistic", min(1.0, (k + frac) / len(passes)))
-
-    if passes:
-        from .candidates.c7_hybrid import C7Hybrid
-        from .context import context_for_pass
-    for n, (k, p) in enumerate(passes):
-        face = p["face_up"]
-        t1 = time.time()
-        try:
-            step(n, 0.0)
-            ctx = context_for_pass(run_dir, k, work)          # validation blocks: service_split
-            ctx.ensure_frames()
-            step(n, 0.15)
-            cand = C7Hybrid(ctx)
-            fit = cand.run_fit()
-            step(n, 0.9)
-            web = real / face
-            if web.exists():
-                shutil.rmtree(web)
-            man = cand.export_web(web)
-            faces.append({"face": face, "pass": p["name"], "recording": ctx.rec, "manifest": f"{REAL_DIR}/{face}/manifest.json",
-                          "renderer": man["renderer"], "web_mb": man.get("web_mb"), "seconds": round(time.time() - t1, 1),
-                          "choice": {k2: fit.get(k2) for k2 in ("fade_deg", "beta", "min_view_sep_deg", "turn_jump_every_view", "views")},
-                          "frames": {"train": len(ctx.train_frames), "val": len(ctx.val_frames)}})
-            log.info(f"realistic view of the {face} ({ctx.rec}): {time.time() - t1:.0f} s, {man.get('web_mb')} MB")
-        except Exception as e:      # the inspection result stands without it
-            log.warning(f"realistic view of the {face} failed: {type(e).__name__}: {e}")
-            failed.append({"face": face, "pass": p.get("name"), "error": f"{type(e).__name__}: {e}"[:300]})
-        finally:
-            for c in work.glob("*/ctx"):          # the decoded frames go in any case
-                shutil.rmtree(c, ignore_errors=True)
-        step(n, 1.0)
+    # two faces (two recordings) at once when there is memory for both (PARALLEL_MIN_GB: one face's peak
+    # is while its samples are gathered): each has its own recording, work folder and bundle/real/<face>,
+    # and the shared files are written here afterwards in the passes' order (2026-11-26)
+    workers = 2 if (len(passes) >= 2 and fast("parfaces") and _available_gb() >= PARALLEL_MIN_GB) else 1
+    if workers > 1:
+        results = _faces_in_parallel(run_dir, passes, progress, workers)
+    else:
+        results = []
+        for n, (k, p) in enumerate(passes):
+            def report(_k, frac, n=n):
+                if progress is not None:
+                    progress("realistic", min(1.0, (n + frac) / len(passes)))
+            results.append(_face_job(str(run_dir), k, p, report))
+            report(k, 1.0)
+    for r in results:
+        if "face" in r:
+            faces.append(r["face"])
+        else:
+            failed.append(r["failed"])
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     index = {"version": 1, "method": METHOD, "faces": faces, "failed": failed, "seconds": round(time.time() - t0, 1),
@@ -124,6 +213,6 @@ def build_realistic(run_dir: str | Path, progress=None, keep_work: bool = False)
         data["realistic"] = {"index": f"{REAL_DIR}/index.json", "method": METHOD, "faces": [f["face"] for f in faces]}
         dpath.write_text(json.dumps(data))
     rep["realistic"] = {k2: index[k2] for k2 in ("method", "seconds", "made")} | {
-        "faces": [{k2: f[k2] for k2 in ("face", "web_mb", "seconds", "choice")} for f in faces], "failed": failed}
+        "faces": [{k2: f[k2] for k2 in ("face", "web_mb", "seconds", "steps_s", "choice")} for f in faces], "failed": failed}
     (run_dir / "run.json").write_text(json.dumps(rep, indent=1))
     return index

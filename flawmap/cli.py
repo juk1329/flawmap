@@ -58,6 +58,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         meta["holdout"] = {k: {"test": len(v["test"]), "val": len(v["val"]), "guard": len(v["guard"]), "train": v["train"]}
                            for k, v in splits.items()}
     best = args.quality == "max"
+    if args.shape == "mesh":
+        # the capture's own shape for items that are not plates (prototype, one recording, no realistic view)
+        from .shape.mesh_run import run_mesh
+
+        if len(passes) != 1:
+            raise SystemExit("--shape mesh takes one --pass (one recording)")
+        rep = run_mesh(passes[0], out, keyframes=args.keyframes, meta=meta, poses_from=args.poses_from)
+        print(f"{len(rep['defects'])} defects, coverage {rep['coverage']['overall']:.1%}, {rep['timing_s']['total']:.0f}s -> {out / 'bundle'}")
+        return 0
     rep = run(passes, args.device, out, keyframes=args.keyframes, board_square_mm=args.square_mm, poses=args.poses,
               board_path=args.board, refine="colmap" if best else None, sharp_views=best, segment=best, meta=meta)
     print(f"{len(rep['defects'])} defects, coverage {rep['coverage']['overall']:.1%}, {rep['timing_s']['total']:.0f}s -> {out / 'bundle'}")
@@ -219,6 +228,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--holdout", default="none", choices=["none", "blocks"],
                    help="blocks: hold out 1-second time blocks (with guard bands) from everything that learns from frames, "
                         "for judging models against real frames later (flawmap compare); written to <out>/holdout.json")
+    r.add_argument("--shape", default="plate", choices=["plate", "mesh"],
+                   help="plate: the fitted plate model (the service); mesh: the capture's own shape from the SAM 2 silhouettes "
+                        "and LiDAR free space, for items that are not plates (prototype, one --pass, no realistic view)")
+    r.add_argument("--poses-from", help="with --shape mesh: a finished plate run of the same recording whose drift-corrected "
+                                       "keyframe poses replace the raw ARKit ones (diagnosis)")
     r.add_argument("--realistic", action="store_true",
                    help="also build the realistic view (C7: measured reflection + real frames, flawmap.recon.service) into the bundle")
     r.set_defaults(func=cmd_run)
