@@ -78,6 +78,40 @@ class WarpCaster:
         hit = face >= 0
         return np.where(hit, t, np.inf), face, b, hit
 
+    def cast_hit_cam(self, cam, T_world_cam: np.ndarray, step: int = 1):
+        """``RaycastScene.cast_hit`` with the rays made on the GPU (``hitgpu``, 2026-11-30): ``raycast.unit_rays``
+        by the same correctly rounded float64 operations, the rotation by numpy's own fused multiply-adds
+        (``utils.exact_gpu``), rounded to float32 as before; only the hit mask comes back. The silhouettes' 1,700
+        half-resolution casts of an iPad inspection spent 9 ms each building rays on the CPU and 4 ms
+        rotating, converting and uploading them. None when the exact kernels are not available here."""
+        try:
+            return self._cast_hit_cam(cam, T_world_cam, step)
+        except Exception:  # pragma: no cover - out of GPU memory or the like: the numpy rays
+            return None
+
+    def _cast_hit_cam(self, cam, T_world_cam: np.ndarray, step: int):
+        from ..utils.exact_gpu import ready, rows_mat3
+
+        if not ready():
+            return None
+        import torch
+
+        dev = "cuda"
+        x = (torch.arange(0, cam.width, step, dtype=torch.float64, device=dev) - cam.cx) / cam.fx
+        y = (torch.arange(0, cam.height, step, dtype=torch.float64, device=dev) - cam.cy) / cam.fy
+        nrm = torch.sqrt(((x * x)[None, :] + (y * y)[:, None]) + 1.0)
+        d = torch.empty(nrm.shape + (3,), dtype=torch.float64, device=dev)
+        d[..., 0] = x[None, :] / nrm
+        d[..., 1] = y[:, None] / nrm
+        d[..., 2] = 1.0 / nrm
+        dw = rows_mat3(d.reshape(-1, 3), np.asarray(T_world_cam, float)[:3, :3].T).to(torch.float32).contiguous()
+        hit = torch.empty(dw.shape[0], dtype=torch.uint8, device=dev)
+        o = wp.vec3(*np.asarray(np.asarray(T_world_cam)[:3, 3], np.float32).tolist())
+        with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
+            wp.launch(_hit_kernel, dim=dw.shape[0], inputs=[self.mesh.id, o, wp.from_torch(dw, dtype=wp.vec3), wp.from_torch(hit)],
+                      device=self.device)
+        return hit.cpu().numpy().astype(bool).reshape(nrm.shape)
+
     def cast_hit(self, origin: np.ndarray, dirs: np.ndarray, chunk: int = 4_000_000) -> np.ndarray:
         """Whether each ray from one ``origin`` hits: ``cast(...)[3]`` for a shared origin, without
         uploading an origin per ray or downloading distances, faces and barycentrics. The origin and

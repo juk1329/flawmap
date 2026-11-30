@@ -17,7 +17,8 @@ from ..utils.io import repo_root
 from .store import Store
 
 STAGE_KO = {
-    "start": "처리 준비", "decode": "영상 읽기", "poses": "카메라 위치 찾기", "register": "기기 모델 맞추기",
+    "start": "처리 준비", "locate": "기기 찾기", "size": "크기 재기", "decode": "영상 읽기", "poses": "카메라 위치 찾기",
+    "register": "기기 모델 맞추기",
     "samples": "표면 색 모으기", "texture": "표면 텍스처 만들기", "detect": "하자 찾기", "evidence": "근거 장면 고르기",
     "bundle": "결과 만들기",
     "realistic": "실물처럼 보기 만들기",

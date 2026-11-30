@@ -43,10 +43,11 @@ def _summary(m: dict) -> dict:
 
 
 def run_compare(base_run: str | Path, candidates: list[str], out_root: str | Path = "runs/compare", refit: bool = False,
-                stress: bool = True, round_name: str = "", turn_only: bool = False) -> dict:
+                stress: bool = True, round_name: str = "", turn_only: bool = False, pass_index: int = 0) -> dict:
     """``turn_only``: render the turntable again and score only it (flicker and jumps), keeping the
-    candidate's other scores and files; for scoring earlier candidates by a new turntable measure."""
-    ctx = CaptureContext.from_run(base_run, out_root)
+    candidate's other scores and files; for scoring earlier candidates by a new turntable measure.
+    ``pass_index``: which recording of a two-face run (each is scored under its own folder)."""
+    ctx = CaptureContext.from_run(base_run, out_root, pass_index=pass_index)
     ctx.ensure_frames()
     idx_path = ctx.out / "index.json"
     index = json.loads(idx_path.read_text()) if idx_path.exists() else {}

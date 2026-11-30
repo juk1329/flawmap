@@ -37,11 +37,14 @@ from scipy import ndimage as ndi
 
 from ..anchor.parametric import PARTS
 from ..surface.maps import ChartMaps, lab_of
+from ..utils.speed import fast
 from .appearance import Region, regions_from_score
 
 DEFAULTS = {"line_thr": 2.0, "line_min_len": 2.0, "spot_dl": 3.0, "spot_min_area": 0.2, "glint_dl": 6.0, "glint_min_len": 1.5,
             "glint_min_bins": 2, "edge_mm": 4.0, "part_mm": 2.5, "design_dl": 8.0, "design_min_area": 20.0, "design_solidity": 0.4,
-            "design_share": 0.4, "min_bins": 3, "min_mask_views": 2, "print_seed_dl": 6.0}
+            "design_share": 0.4, "min_bins": 3, "min_mask_views": 2, "print_seed_dl": 6.0,
+            # crackline (tried 2026-11-30): long faint curves, a contrario (detect.lines)
+            "crack_log10_nfa": -10.0, "crack_min_len": 5.0, "crack_design_mm": 2.0}
 
 
 @dataclass
@@ -54,6 +57,7 @@ class ChartScores:
     edge: np.ndarray         # (rows, cols) bool outline band
     valid: np.ndarray        # (rows, cols) bool texels with enough direction bins
     albedo: np.ndarray       # (rows, cols, 3) uint8
+    crack: np.ndarray | None = None     # (rows, cols) significance of long faint curves, 10 at the threshold (crackline)
 
 
 def _contrast(L: np.ndarray, comp: np.ndarray, res: float) -> float:
@@ -204,7 +208,15 @@ def chart_scores(cm: ChartMaps, dec, cfg: dict | None = None, raised: np.ndarray
     spot = np.abs(cv2.GaussianBlur(hp, (0, 0), 1.2) - cv2.GaussianBlur(hp, (0, 0), 3.5)).astype(np.float32)
     spot[~valid] = 0
     glint, nbins = glint_maps(cm, dec, valid, cfg["glint_dl"])
-    return ChartScores(line, spot, glint, nbins, dm, edge, valid, alb), recs
+    crack = None
+    if fast("crackline"):
+        from .lines import crack_curves
+
+        sup = valid & inner & ~edge & ~ndi.binary_dilation(dm, iterations=max(1, int(round(cfg["crack_design_mm"] / res))))
+        crack = np.zeros(L.shape, np.float32)
+        for cv in crack_curves(L, sup, res, response_valid=valid & inner, log10_eps=0.0):
+            crack[cv.rows, cv.cols] = np.maximum(crack[cv.rows, cv.cols], 10.0 * cv.log10_nfa / cfg["crack_log10_nfa"])
+    return ChartScores(line, spot, glint, nbins, dm, edge, valid, alb, crack), recs
 
 
 def _merge_overlapping(regions: list[Region], g, gap_mm: float = 0.5) -> list[Region]:
@@ -251,7 +263,8 @@ def multiview_regions(cm: ChartMaps, dec, cfg: dict | None = None, raised: np.nd
     g = cm.geom
     support = sc.valid & ~sc.edge
     ratio = np.maximum.reduce([sc.line / cfg["line_thr"], sc.spot / cfg["spot_dl"],
-                               np.where(sc.glint_bins >= cfg["glint_min_bins"], sc.glint / cfg["glint_dl"], 0.0)]) * 10.0
+                               np.where(sc.glint_bins >= cfg["glint_min_bins"], sc.glint / cfg["glint_dl"], 0.0)]
+                              + ([sc.crack / 10.0] if sc.crack is not None else [])) * 10.0
     cand = []
     for kind, z, thr, area, ln in (("crack", sc.line / cfg["line_thr"] * 10, 10.0, 0.2, cfg["line_min_len"]),
                                    ("scratch", np.where(sc.glint_bins >= cfg["glint_min_bins"], sc.glint / cfg["glint_dl"], 0.0) * 10, 10.0,
@@ -263,12 +276,21 @@ def multiview_regions(cm: ChartMaps, dec, cfg: dict | None = None, raised: np.nd
             r.extra["channel"] = {"crack": "surface line", "scratch": "fixed glint", "spot": "surface spot"}[kind]
         cand += rs
     cand = _merge_overlapping(cand, g)
+    if sc.crack is not None:
+        # crack curves stay apart from the other channels' regions: a crack network starting at a camera module
+        # merged into the module's region (a raised design element), which then hid it as design (2026-11-30)
+        rs = regions_from_score(cm, sc.crack, 10.0 - 1e-6, 0.0, "crack", support=support, open_iter=0, close_iter=2,
+                                min_length_mm=cfg["crack_min_len"])
+        for r in rs:
+            r.extra["channel"] = "surface crack line"
+        cand += rs
     defects, design = [], []
     for r in cand:
         rr, cc = np.divmod(g.flat_index[r.texels], g.shape[1])
         r.score = float(ratio[rr, cc].max())
         r.extra["channels"] = {"line": round(float(sc.line[rr, cc].max()), 2), "spot_dl": round(float(sc.spot[rr, cc].max()), 2),
-                               "glint_dl": round(float(sc.glint[rr, cc].max()), 2), "glint_bins": int(sc.glint_bins[rr, cc].max())}
+                               "glint_dl": round(float(sc.glint[rr, cc].max()), 2), "glint_bins": int(sc.glint_bins[rr, cc].max()),
+                               **({"crack": round(float(sc.crack[rr, cc].max()), 2)} if sc.crack is not None else {})}
         share = float(sc.design[rr, cc].mean())
         r.extra["design_share"] = round(share, 2)
         (design if share >= cfg["design_share"] else defects).append(r)

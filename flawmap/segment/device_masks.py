@@ -33,9 +33,24 @@ from ..geometry.camera import Camera
 from ..geometry.transforms import inv_T
 from ..surface.raycast import RaycastScene
 from ..utils.io import data_root
+from ..utils.speed import fast
 
 CHECKPOINT = "models/sam2.1_hiera_small.pt"
 CONFIG = "configs/sam2.1/sam2.1_hiera_s.yaml"
+
+
+_MODELS: dict = {}
+
+
+def _cached(kind: str):
+    """SAM 2 built once per process (``sam2gpu``): the video predictor and the image model are kept apart, as
+    the video predictor's mask decoder is set up differently."""
+    if kind not in _MODELS:
+        from sam2.build_sam import build_sam2, build_sam2_video_predictor
+
+        build = build_sam2_video_predictor if kind == "video" else build_sam2
+        _MODELS[kind] = build(CONFIG, str(data_root() / CHECKPOINT), device="cuda")
+    return _MODELS[kind]
 
 
 def available() -> bool:
@@ -79,21 +94,51 @@ def track_device(frames: dict[int, np.ndarray], prompts: dict[int, dict], max_si
     Propagated forwards and backwards from the prompted frames; a frame's mask is the union of the
     two directions."""
     import torch
+
+    from ..utils.gpu import free_bytes
+
+    # sam2gpu / sam2feat keep the frames (12.6 MB each at 1024 px), the tracking state and the image features on
+    # the GPU, which other jobs share: only with room to spare, and on running out the old path (frames and
+    # state on the CPU) runs again (2026-11-30: three RL trainings held 6.5 GB and the cc53 locate ran out)
+    room = free_bytes() > len(frames) * 26e6 + 3.0e9 if torch.cuda.is_available() else False
+    keep, feat = fast("sam2gpu") and room, fast("sam2feat") and room
+    try:
+        return _track_device(frames, prompts, max_side, out_scale, log, keep, feat)
+    except torch.OutOfMemoryError:
+        if not (keep or feat):
+            raise
+        release()
+        log("  sam2: out of GPU memory; again with the frames and state on the CPU")
+        return _track_device(frames, prompts, max_side, out_scale, log, False, False)
+
+
+def _track_device(frames, prompts, max_side, out_scale, log, keep: bool, feat: bool) -> dict[int, np.ndarray]:
+    import torch
     from sam2.build_sam import build_sam2_video_predictor
+
+    import hashlib
 
     ids = sorted(frames)
     h, w = frames[ids[0]].shape[:2]
     s = min(1.0, max_side / max(h, w))
     work = Path(tempfile.mkdtemp(prefix="flawmap_sam2_"))
+    restore = None
     try:
+        sig = hashlib.sha1()
         for j, i in enumerate(ids):
             img = frames[i] if s == 1.0 else cv2.resize(frames[i], (int(round(w * s)), int(round(h * s))), interpolation=cv2.INTER_AREA)
-            cv2.imwrite(str(work / f"{j:05d}.jpg"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
-        predictor = build_sam2_video_predictor(CONFIG, str(data_root() / CHECKPOINT), device="cuda")
+            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+            (work / f"{j:05d}.jpg").write_bytes(buf.tobytes())
+            sig.update(buf.tobytes())
+        # sam2gpu (2026-11-30): one video predictor per process, and the frames and the tracking state kept on
+        # the GPU instead of moved to the CPU and back between frames (the same tensors either way)
+        predictor = _cached("video") if fast("sam2gpu") else build_sam2_video_predictor(CONFIG, str(data_root() / CHECKPOINT), device="cuda")
+        if feat:
+            restore = _keep_features(predictor, sig.hexdigest(), keep)
         out: dict[int, np.ndarray] = {}
         n_prompted = 0
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            state = predictor.init_state(video_path=str(work), offload_video_to_cpu=True, offload_state_to_cpu=True)
+            state = predictor.init_state(video_path=str(work), offload_video_to_cpu=not keep, offload_state_to_cpu=not keep)
             pos = {i: j for j, i in enumerate(ids)}
             for i, pr in prompts.items():
                 if i not in pos or not pr:
@@ -120,12 +165,96 @@ def track_device(frames: dict[int, np.ndarray], prompts: dict[int, dict], max_si
                     m = m > 0.5
                     out[i] = m if i not in out else (out[i] | m) if reverse else m
             predictor.reset_state(state)
-        del predictor
+        del state
+        if not fast("sam2gpu"):
+            del predictor
         torch.cuda.empty_cache()
         log(f"  sam2: masks for {len(out)}/{len(ids)} frames, prompted on {n_prompted}")
         return out
     finally:
+        if restore is not None:
+            restore()
         shutil.rmtree(work, ignore_errors=True)
+
+
+_FEATS: dict = {}
+
+
+def release() -> None:
+    """Drops what ``sam2feat`` keeps of a pass (the frames and their image features, a few GB on the GPU);
+    the device locate calls it when it is done with a pass."""
+    if _FEATS:
+        _FEATS.clear()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:  # pragma: no cover
+            pass
+
+
+def _keep_features(predictor, key: str, frames_on_gpu: bool = True):
+    """``sam2feat`` (2026-11-30): the image encoder's output of every frame kept for the pass, so the
+    backward propagation, the prompted frames and the second round of prompts (``anchor.locate``: point
+    prompts, then box prompts, on the same keyframes) reuse what the first look at a frame computed. The
+    encoder's output depends on the frame alone, and the predictor reads it from the same cache entry it
+    would have filled itself; SAM 2 keeps only the latest frame (its ``_get_image_feature``). Kept per frame:
+    ``backbone_fpn`` and ``vision_features`` (12.6 MB at 1024 px); the position encodings depend on the
+    feature maps' shape only and are kept once (checked equal frame by frame). On the GPU when there is
+    room, else in host memory. The store belongs to one set of frames (``key``: the JPEGs' bytes) and is
+    dropped for another (``release`` after the locate). Returns the undo."""
+    import torch
+
+    from ..utils.gpu import free_bytes
+
+    if _FEATS.get("key") != key:
+        _FEATS.clear()
+        _FEATS.update(key=key, store={}, pos=None, gpu=free_bytes() > 3.5e9)
+    store = _FEATS["store"]
+    orig = predictor._get_image_feature
+
+    def get(inference_state, frame_idx, batch_size):
+        got = store.get(frame_idx)
+        if got is not None and frame_idx not in inference_state["cached_features"]:
+            dev = inference_state["device"]
+            image = inference_state["images"][frame_idx].to(dev).float().unsqueeze(0)
+            fpn, vf = got
+            bo = {"backbone_fpn": [t.to(dev) for t in fpn], "vision_pos_enc": list(_FEATS["pos"]), "vision_features": vf.to(dev)}
+            inference_state["cached_features"] = {frame_idx: (image, bo)}
+        feats = orig(inference_state, frame_idx, batch_size)
+        if got is None:
+            bo = inference_state["cached_features"][frame_idx][1]
+            pos = bo["vision_pos_enc"]
+            if _FEATS["pos"] is None:
+                _FEATS["pos"] = list(pos)
+            elif not all(a is b or (a.shape == b.shape and torch.equal(a, b)) for a, b in zip(_FEATS["pos"], pos)):
+                return feats            # another encoding (never seen): this frame is computed again when needed
+            mv = (lambda t: t) if _FEATS["gpu"] else (lambda t: t.to("cpu"))
+            store[frame_idx] = ([mv(t) for t in bo["backbone_fpn"]], mv(bo["vision_features"]))
+        return feats
+
+    predictor._get_image_feature = get
+    # the frames as SAM 2 loads them (decoded, resized to 1024 x 1024, normalised), loaded once for the pass
+    import sam2.sam2_video_predictor as svp
+
+    load = svp.load_video_frames
+
+    def load_once(*args, **kwargs):
+        got = _FEATS.get("frames")
+        if got is not None and got[0] == (kwargs.get("offload_video_to_cpu"), kwargs.get("image_size")):
+            return got[1]
+        res = load(*args, **kwargs)
+        if frames_on_gpu:
+            _FEATS["frames"] = ((kwargs.get("offload_video_to_cpu"), kwargs.get("image_size")), res)
+        return res
+
+    svp.load_video_frames = load_once
+
+    def undo():
+        predictor.__dict__.pop("_get_image_feature", None)
+        svp.load_video_frames = load
+
+    return undo
 
 
 def object_hypotheses(frames: dict[int, np.ndarray], points: dict[int, np.ndarray], max_side: int = 1024) -> dict[int, list]:
@@ -137,7 +266,8 @@ def object_hypotheses(frames: dict[int, np.ndarray], points: dict[int, np.ndarra
     from sam2.build_sam import build_sam2
     from sam2.sam2_image_predictor import SAM2ImagePredictor
 
-    model = build_sam2(CONFIG, str(data_root() / CHECKPOINT), device="cuda")
+    keep = fast("sam2gpu")
+    model = _cached("image") if keep else build_sam2(CONFIG, str(data_root() / CHECKPOINT), device="cuda")
     pred = SAM2ImagePredictor(model)
     out = {}
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):

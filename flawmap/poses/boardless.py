@@ -25,6 +25,7 @@ and a smooth drift, a wrong edge in single views is outvoted.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import cv2
@@ -33,7 +34,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from ..anchor.parametric import _resample_closed, outward_normals, rest_pose
-from ..anchor.register import _grad, _project, mask_fields, mask_weight_for, match_edges, register_device, silhouette_points
+from ..anchor.register import (_grad, _project, mask_fields, mask_weight_for, match_edges, register_device, silhouette_points,
+                               silhouette_points_many)
 from ..geometry.camera import Camera
 from ..geometry.mesh_io import LabeledMesh
 from ..geometry.transforms import inv_T, make_T, rot_z, se3_exp
@@ -49,6 +51,8 @@ class BoardlessResult:
     poses: CapturePoses
     T_world_cad: np.ndarray
     info: dict = field(default_factory=dict)
+    fit: "JointFit | None" = None         # the final joint fit (its knots start a later fit of the same pass: posewarm)
+    twin_clear: bool | None = None        # whether the 180-degree twin was clear (posewarm inherits only then)
 
 
 # ---------------------------------------------------------------------------- where the device is
@@ -389,9 +393,9 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
         if fit_scale:
             # silhouettes of the plate at its current size; the points are kept in unit-plate coordinates
             scene = RaycastScene(LabeledMesh(model.mesh.vertices * s_now, model.mesh.faces, model.mesh.face_label), None)
-        for i in views:
-            Twc = drift_of(i, knots, c) @ Tw[i]
-            X, n2 = silhouette_points(scene, cams[i], inv_T(T_wcad) @ Twc)
+        Twcs = [drift_of(i, knots, c) @ Tw[i] for i in views]
+        sils = silhouette_points_many(scene, [(cams[i], inv_T(T_wcad) @ Twc) for i, Twc in zip(views, Twcs)])
+        for i, Twc, (X, n2) in zip(views, Twcs, sils):
             if len(X) == 0:
                 continue
             X = X / s_now
@@ -413,19 +417,19 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
         if not data:
             break
 
-        def residuals(qq):
-            T_wcad_, knots_ = unpack(qq)
-            sc = scale_of(qq)
-            c_ = T_wcad_[:3, 3]
-            out = []
-            for i, X, n2, tgt in data:
-                Twc = drift_of(i, knots_, c_) @ Tw[i]
-                p, _ = _project(cams[i], inv_T(Twc), (X * sc) @ T_wcad_[:3, :3].T + T_wcad_[:3, 3])
-                out.append(np.einsum("ij,ij->i", p - tgt, n2))
-            for i, Xm in mdata:
-                Twc = drift_of(i, knots_, c_) @ Tw[i]
-                p, _ = _project(cams[i], inv_T(Twc), (Xm * sc) @ T_wcad_[:3, :3].T + T_wcad_[:3, 3])
-                out.append(wm * fields[i](p)[0])
+        def seg_data(k, T_wcad_, knots_, sc, c_):
+            i, X, n2, tgt = data[k]
+            Twc = drift_of(i, knots_, c_) @ Tw[i]
+            p, _ = _project(cams[i], inv_T(Twc), (X * sc) @ T_wcad_[:3, :3].T + T_wcad_[:3, 3])
+            return np.einsum("ij,ij->i", p - tgt, n2)
+
+        def seg_mask(k, T_wcad_, knots_, sc, c_):
+            i, Xm = mdata[k]
+            Twc = drift_of(i, knots_, c_) @ Tw[i]
+            p, _ = _project(cams[i], inv_T(Twc), (Xm * sc) @ T_wcad_[:3, :3].T + T_wcad_[:3, 3])
+            return wm * fields[i](p)[0]
+
+        def priors(qq, T_wcad_, knots_, sc):
             kk = np.diff(knots_, axis=0) if prior_steps else knots_[1:]
             pri = [kk[:, :3].ravel() / np.tile(sr, n_knots - 1), kk[:, 3:].ravel() / sigma_knot_mm]
             if quadratic_prior:
@@ -438,7 +442,106 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
                 # filmed only from above (cc53da7c23, 2026-11-18) the side band hardly showed and the
                 # factor ran to 0, and the plate model could not be built
                 pri.append(np.array([qq[-1] / (thickness_sigma if thickness_sigma else 0.25)]))
-            return np.concatenate(out + pri)
+            return pri
+
+        # which views each drift knot moves: a view's drift is interpolated between its knots k0 and k0 + 1
+        seg_views = [data[k][0] for k in range(len(data))] + [mdata[k][0] for k in range(len(mdata))]
+        seg_len = [len(data[k][1]) for k in range(len(data))] + [len(mdata[k][1]) for k in range(len(mdata))]
+        seg_off = np.concatenate([[0], np.cumsum(seg_len)]).astype(int)
+        n_seg = len(seg_views)
+        last = {}
+        jac_check = []
+        # posenb (2026-11-30): the segments' rows in one compiled loop by numpy's arithmetic (fast_residuals)
+        ev = None
+        if fast("posenb"):
+            from .fast_residuals import SegmentEval, available
+
+            if available():
+                try:
+                    ev = SegmentEval(data, mdata, cams, fields, wm)
+                except Exception as e:  # pragma: no cover - e.g. mask fields of different sizes: numpy segments
+                    log(f"  posenb: numpy segments ({type(e).__name__}: {e})")
+                    ev = None
+
+        def seg_numpy(k, T_wcad_, knots_, sc, c_):
+            return seg_data(k, T_wcad_, knots_, sc, c_) if k < len(data) else seg_mask(k - len(data), T_wcad_, knots_, sc, c_)
+
+        def segs_fast(segs, T_wcad_, knots_, sc, c_, buf):
+            """Rows of ``segs`` into ``buf`` (the round's row layout): the compiled loop for all but the small ones."""
+            for i in {seg_views[k] for k in segs}:
+                ev.set_view(i, inv_T(drift_of(i, knots_, c_) @ Tw[i]))
+            big = [k for k in segs if not ev.small[k]]
+            if big:
+                ev.evaluate(big, T_wcad_, sc, buf)
+            for k in segs:
+                if ev.small[k]:
+                    buf[seg_off[k]:seg_off[k + 1]] = seg_numpy(k, T_wcad_, knots_, sc, c_)
+
+        def residuals(qq):
+            T_wcad_, knots_ = unpack(qq)
+            sc = scale_of(qq)
+            c_ = T_wcad_[:3, 3]
+            if ev is not None:
+                buf = np.empty(int(seg_off[-1]))
+                segs_fast(range(n_seg), T_wcad_, knots_, sc, c_, buf)
+                out = [buf]
+            else:
+                out = [seg_data(k, T_wcad_, knots_, sc, c_) for k in range(len(data))]
+                out += [seg_mask(k, T_wcad_, knots_, sc, c_) for k in range(len(mdata))]
+            r = np.concatenate(out + priors(qq, T_wcad_, knots_, sc))
+            last["x"], last["f"] = qq.copy(), r
+            return r
+
+        def jac_exact(qq):
+            """scipy's 2-point Jacobian (its steps, its bound handling, (f(x + h e_j) - f(x)) / dx per column),
+            with each column computed only on the rows its parameter can change: a drift knot moves only the
+            views interpolated from it, so the other rows' difference is exactly 0 (2026-11-30, ``posejac``).
+            The same matrix as least_squares' own finite differences, bit for bit."""
+            from scipy.optimize._numdiff import _adjust_scheme_to_bounds, _compute_absolute_step
+
+            f0 = last["f"] if ("x" in last and np.array_equal(last["x"], qq)) else residuals(qq)
+            lb = np.broadcast_to(np.asarray(bounds[0], float), qq.shape)
+            ub = np.broadcast_to(np.asarray(bounds[1], float), qq.shape)
+            h = _compute_absolute_step(None, qq, f0, "2-point")
+            h, _ = _adjust_scheme_to_bounds(qq, h, 1, "1-sided", lb, ub)
+            m, nq = f0.size, qq.size
+            Jt = np.empty((nq, m))                 # filled by columns and returned transposed, as scipy does
+            off_pri = int(seg_off[-1])
+            colbuf = np.empty(off_pri)
+            x1 = qq.copy()
+            n_pose, n_knot_par = 4, 6 * (n_knots - 1)
+            for col in range(nq):
+                x1[col] += h[col]
+                dx = x1[col] - qq[col]
+                Jt[col] = 0.0 / dx
+                T_, kn_ = unpack(x1)
+                sc_ = scale_of(x1)
+                c_ = T_[:3, 3]
+                if n_pose <= col < n_pose + n_knot_par:
+                    kq = (col - n_pose) // 6 + 1                       # the knot this parameter belongs to
+                    segs = [s for s in range(n_seg) if w_knot[seg_views[s]][0] in (kq - 1, kq)]
+                else:
+                    segs = range(n_seg)
+                if ev is not None:
+                    segs_fast(segs, T_, kn_, sc_, c_, colbuf)
+                    for s in segs:
+                        Jt[col, seg_off[s]:seg_off[s + 1]] = (colbuf[seg_off[s]:seg_off[s + 1]] - f0[seg_off[s]:seg_off[s + 1]]) / dx
+                else:
+                    for s in segs:
+                        new = seg_data(s, T_, kn_, sc_, c_) if s < len(data) else seg_mask(s - len(data), T_, kn_, sc_, c_)
+                        Jt[col, seg_off[s]:seg_off[s + 1]] = (new - f0[seg_off[s]:seg_off[s + 1]]) / dx
+                pri = np.concatenate(priors(x1, T_, kn_, sc_))
+                Jt[col, off_pri:] = (pri - f0[off_pri:]) / dx
+                x1[col] = qq[col]
+            if os.environ.get("FLAWMAP_CHECK_JAC"):
+                # verification runs only: scipy's own finite differences, compared bit for bit
+                from scipy.optimize._numdiff import approx_derivative
+
+                ref = approx_derivative(residuals, qq, method="2-point", f0=f0, bounds=(lb, ub))
+                jac_check.append(int(np.sum(ref != Jt.T)))
+                if jac_check[-1]:
+                    log(f"  JACOBIAN CHECK: {jac_check[-1]} of {ref.size} entries differ from scipy's")
+            return Jt.T
 
         n_data = sum(len(d[1]) for d in data)
         r0 = residuals(q)[:n_data]
@@ -449,7 +552,8 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
             hi = np.r_[np.full(4, np.inf), kb, np.full(ns, np.inf)]
             q = np.clip(q, lo + 1e-9, hi - 1e-9)
             bounds = (lo, hi)
-        sol = least_squares(residuals, q, loss="huber", f_scale=huber_px, max_nfev=30, bounds=bounds,
+        sol = least_squares(residuals, q, jac=jac_exact if fast("posejac") else "2-point", loss="huber", f_scale=huber_px,
+                            max_nfev=30, bounds=bounds,
                             x_scale=np.r_[0.05, 0.2, 0.2, 0.2, np.tile(np.r_[1e-3, 1e-3, 1e-3, 0.2, 0.2, 0.2], n_knots - 1),
                                           np.full(ns, 3e-3)])
         q = sol.x
@@ -477,7 +581,7 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
 def boardless_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], model, face_up: str,
                     n_search_views: int = 12, early_share: float = 0.3, n_fit_views: int = 48, polish: bool = False,
                     min_lens_contrast: float = 15.0, plate=None, masks: dict[int, np.ndarray] | None = None,
-                    z_floor: float | None = None, fit_plate: bool = False, log=print) -> BoardlessResult:
+                    z_floor: float | None = None, fit_plate: bool = False, warm: dict | None = None, log=print) -> BoardlessResult:
     """Camera poses (mm, a z-up world tied to the first part of the recording) for ``frames``.
     ``plate`` (``anchor.floor_outline.FloorPlate``) adds the device's measured pose on the floor to the
     candidates; for a fitted plate model (no drawing) it is measured here when not given.
@@ -565,12 +669,33 @@ def boardless_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera],
     else:
         trials.sort(key=lambda x: x[0])
     info["candidates_px"] = [round(t[0], 3) for t in trials]
+    # whether the 180-degree twin was clear (a later fit of this pass may then start from this one: posewarm)
+    if len(trials) < 2:
+        twin_clear = True
+    elif "candidates_lens_contrast" in info:
+        cons = [t[2] for t in trials]
+        twin_clear = cons[0] is not None and (cons[1] is None or cons[0] - cons[1] >= min_lens_contrast)
+    else:
+        twin_clear = bool(trials[1][0] > trials[0][0] * 1.3 + 0.1)
     log(f"  boardless: candidates (median px after a short fit) {info['candidates_px']}"
         + (f", lens contrast {info['candidates_lens_contrast']}" if "candidates_lens_contrast" in info else ""))
     # grow the time window: drift late in the recording is tens of pixels, beyond any search window,
     # so each window starts from the drift found so far (knots past the window copy the last one)
     fit = trials[0][1]
-    for frac in (0.4, 0.7, 1.0):
+    fracs = (0.4, 0.7, 1.0)
+    if warm is not None and fast("posewarm") and len(warm.get("knots", ())) == n_knots:
+        # posewarm (tried 2026-11-30): this pass was posed for the size estimate with a plate of nearly this size; its
+        # pose and drift start the last window here, after the twin trials above decided the heading as before (a
+        # plate's two twins fit the outline equally, 1.308 / 1.309 px on cc53, so the size fit's choice is not
+        # inherited: its pose is turned 180 deg about the vertical when it points the other way)
+        Tw0 = np.asarray(warm["T_world_cad"], float).copy()
+        a, b = Tw0[:3, 0], fit.T_world_cad[:3, 0]
+        if a[0] * b[0] + a[1] * b[1] < 0:
+            Tw0[:3, :3] = rot_z(180.0) @ Tw0[:3, :3]
+        fit = type(fit)(Tw0, fit.drift, np.asarray(warm["knots"], float).copy(), [], {}, fit.scale)
+        fracs = (1.0,)
+        info["warm_start"] = True
+    for frac in fracs:
         vs = window(frac)
         t_end = max(times[i] for i in vs)
         kn = fit.knots.copy()
@@ -580,6 +705,10 @@ def boardless_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera],
         fit = joint_fit(model, face_up, frames, cams, Tw, times, fit.T_world_cad, zf, vs, kt, knots_init=kn,
                         searches=(10.0, 6.0, 4.0) if frac < 1.0 else (6.0, 4.0, 3.0, 2.5), masks=masks,
                         fit_scale=fit_scale, scale_init=fit.scale, thickness_sigma=t_sigma, log=log)
+    if not polish:
+        res = _boardless_result(fit, ids, Tw, info, log)
+        res.twin_clear = twin_clear
+        return res
     final = {i: fit.drift[i] @ Tw[i] for i in ids}
     if polish:
         # optional last step: each frame on its own, a few pixels from the joint fit and pulled to it.
@@ -606,8 +735,23 @@ def boardless_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera],
     log(f"  boardless: ARKit drift up to {info['drift_mm_max']:.1f} mm / {info['drift_deg_max']:.2f} deg, "
         f"outline residual {info['median_px']:.2f} px")
     poses = CapturePoses(ids, final, {i: "model" for i in ids}, {}, T_W_ARK, {"mode": "boardless", **info})
-    return BoardlessResult(poses, fit.T_world_cad, info)
+    return BoardlessResult(poses, fit.T_world_cad, info, fit, twin_clear)
 
+
+def _boardless_result(fit, ids, Tw, info, log) -> BoardlessResult:
+    """``boardless_poses``' result from its last joint fit (without the optional polish)."""
+    final = {i: fit.drift[i] @ Tw[i] for i in ids}
+    c = fit.T_world_cad[:3, 3]
+    dv = np.array([_drift_vec(fit.drift[i], c) for i in ids])
+    info.update({"n_frames": len(ids), "n_knots": len(fit.knots), "rounds": fit.rounds,
+                 "drift_mm_max": float(np.linalg.norm(dv[:, 3:], axis=1).max()),
+                 "drift_deg_max": float(np.degrees(np.linalg.norm(dv[:, :3], axis=1)).max()),
+                 "median_px": fit.rounds[-1]["median_abs_px_after"] if fit.rounds else None,
+                 "plate_scale": None if fit.scale is None else [round(float(x), 5) for x in fit.scale]})
+    log(f"  boardless: ARKit drift up to {info['drift_mm_max']:.1f} mm / {info['drift_deg_max']:.2f} deg, "
+        f"outline residual {info['median_px']:.2f} px")
+    poses = CapturePoses(ids, final, {i: "model" for i in ids}, {}, T_W_ARK, {"mode": "boardless", **info})
+    return BoardlessResult(poses, fit.T_world_cad, info, fit)
 
 def tilted_poses(cap, frames: dict[int, np.ndarray], cams: dict[int, Camera], model, face_up: str, inits: list[np.ndarray],
                  T_base: np.ndarray, masks: dict[int, np.ndarray] | None = None, n_fit_views: int = 48, fit_plate: bool = False,

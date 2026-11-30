@@ -378,7 +378,16 @@ def decompose_chart(geom: ChartGeometry, passes: list[PassFrames], reference_rgb
     geom_c = chart_geometry(model, geom.chart, res=geom.res * k) if (model is not None and k > 1) else geom
     k = k if geom_c is not geom else 1
     cmap = coarse_map(geom, geom_c, k) if k > 1 else np.arange(len(geom.point))
-    best_c, own_p, own_f, scan_info = scan_slots(geom_c, passes, stride=stride)
+    scan = scan_slots
+    collect, fuse_fn = collect_slot_samples, fuse
+    if fast("decompthreads"):
+        # the same arrays with the frames' work in threads (texture.decompose_par, 2026-11-30)
+        from .decompose_par import collect_slot_samples_threaded as collect, scan_slots_threaded as scan
+    from ..utils.gpu import cuda_ready
+
+    if cuda_ready("fusegpu", need_bytes=1_000_000_000):
+        from .gpu_fuse import fuse_gpu as fuse_fn       # the same arrays on the GPU (texture.gpu_fuse)
+    best_c, own_p, own_f, scan_info = scan(geom_c, passes, stride=stride)
     # frames owning almost nothing are dropped
     key = own_p.astype(np.int64) * 1_000_000 + own_f
     ok_slot = own_f >= 0
@@ -405,8 +414,14 @@ def decompose_chart(geom: ChartGeometry, passes: list[PassFrames], reference_rgb
     # the rounds differ only in the reference: round 0's frames on the chart serve round 1 too
     cache = {} if (rounds > 1 and align and geom.chart in ("screen", "back") and fast("decompcache")) else None
     for rnd in range(max(1, rounds)):
-        samples, have, sinfo = collect_slot_samples(geom, geom_c, cmap, passes, own_p, own_f, ref, rv, align=align, cache=cache)
-        out = fuse(samples, res_f, have)
+        samples, have, sinfo = collect(geom, geom_c, cmap, passes, own_p, own_f, ref, rv, align=align, cache=cache)
+        try:
+            out = fuse_fn(samples, res_f, have)
+        finally:
+            if fuse_fn is not fuse:
+                from ..utils.gpu import release_cache
+
+                release_cache()
         rinfo.append(sinfo)
         log(f"  decompose {geom.chart} round {rnd}: {sinfo['decoded']} frames, {sinfo['aligned']} aligned "
             f"(shift p50 {sinfo['shift_mm_p50']} mm, p90 {sinfo['shift_mm_p90']} mm)")

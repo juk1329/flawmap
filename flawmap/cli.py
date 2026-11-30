@@ -58,15 +58,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         meta["holdout"] = {k: {"test": len(v["test"]), "val": len(v["val"]), "guard": len(v["guard"]), "train": v["train"]}
                            for k, v in splits.items()}
     best = args.quality == "max"
-    if args.shape == "mesh":
-        # the capture's own shape for items that are not plates (prototype, one recording, no realistic view)
-        from .shape.mesh_run import run_mesh
-
-        if len(passes) != 1:
-            raise SystemExit("--shape mesh takes one --pass (one recording)")
-        rep = run_mesh(passes[0], out, keyframes=args.keyframes, meta=meta, poses_from=args.poses_from)
-        print(f"{len(rep['defects'])} defects, coverage {rep['coverage']['overall']:.1%}, {rep['timing_s']['total']:.0f}s -> {out / 'bundle'}")
-        return 0
     rep = run(passes, args.device, out, keyframes=args.keyframes, board_square_mm=args.square_mm, poses=args.poses,
               board_path=args.board, refine="colmap" if best else None, sharp_views=best, segment=best, meta=meta)
     print(f"{len(rep['defects'])} defects, coverage {rep['coverage']['overall']:.1%}, {rep['timing_s']['total']:.0f}s -> {out / 'bundle'}")
@@ -117,7 +108,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     from .recon.runner import run_compare
 
     idx = run_compare(args.base_run, [c.strip() for c in args.candidates.split(",") if c.strip()], args.out, refit=args.refit,
-                      stress=not args.no_stress, round_name=args.round, turn_only=args.turn_only)
+                      stress=not args.no_stress, round_name=args.round, turn_only=args.turn_only, pass_index=args.pass_index)
     for c in idx.get("candidates", []):
         s = c["summary"]
         print(f"{c['id']:4s} {c['label']}: held-out PSNR {s.get('psnr_g')} (gain fitted), LPIPS {s.get('lpips_g')}, "
@@ -228,11 +219,6 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--holdout", default="none", choices=["none", "blocks"],
                    help="blocks: hold out 1-second time blocks (with guard bands) from everything that learns from frames, "
                         "for judging models against real frames later (flawmap compare); written to <out>/holdout.json")
-    r.add_argument("--shape", default="plate", choices=["plate", "mesh"],
-                   help="plate: the fitted plate model (the service); mesh: the capture's own shape from the SAM 2 silhouettes "
-                        "and LiDAR free space, for items that are not plates (prototype, one --pass, no realistic view)")
-    r.add_argument("--poses-from", help="with --shape mesh: a finished plate run of the same recording whose drift-corrected "
-                                       "keyframe poses replace the raw ARKit ones (diagnosis)")
     r.add_argument("--realistic", action="store_true",
                    help="also build the realistic view (C7: measured reflection + real frames, flawmap.recon.service) into the bundle")
     r.set_defaults(func=cmd_run)
@@ -255,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--refit", action="store_true", help="fit again even if the candidate's artifact exists")
     cp.add_argument("--no-stress", action="store_true", help="skip the stress views (held-out frames only)")
     cp.add_argument("--round", default="", help="label of this comparison round (stored with the scores)")
+    cp.add_argument("--pass-index", type=int, default=0, help="which recording of a two-face run (0: the first --pass)")
     cp.add_argument("--turn-only", action="store_true",
                     help="render and score only the turntable again (flicker, jumps), keeping the other scores")
     cp.set_defaults(func=cmd_compare)

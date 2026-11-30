@@ -24,10 +24,34 @@ from ...anchor.parametric import CHARTS
 from ...utils.timing import STEPS as STEP_TIMES
 from ..envmap import pole_soften
 from ..render import PlateRaster, atlas_sampler
+from ...utils.logging import get_logger
 from .base import Candidate
 from .plate_fit import ENV_H, ENV_W, SH_RES, FaceSamples, PlateAppearance
 
+log = get_logger("flawmap.recon")
+
 STEPS = 4000
+
+
+def _fit_with_room(app, samples, rebuild):
+    """``app.fit`` with the samples on the GPU only while there is room for training beside them; on running out
+    of GPU memory (other jobs share it) the samples go to the host and None asks the caller to fit a fresh
+    model on them (2026-11-30)."""
+    import torch
+
+    from ...utils.gpu import free_bytes
+
+    if getattr(samples, "t", None) is not None and torch.cuda.is_available() and free_bytes() < 1.5e9:
+        log.warning(f"C1: {free_bytes() / 1e9:.1f} GB free on the GPU; samples kept on the host")
+        samples.to_host()
+    try:
+        return app.fit(samples, steps=STEPS)
+    except torch.OutOfMemoryError:
+        if getattr(samples, "t", None) is None:
+            raise
+        log.warning("C1: out of GPU memory in training; again with the samples on the host")
+        samples.to_host()
+        return None
 
 
 class _PlateVD(Candidate):
@@ -52,7 +76,10 @@ class _PlateVD(Candidate):
         app = PlateAppearance(ctx, self.kind, base_img, res, proxy=self.proxy)
         with STEP_TIMES("c1_samples"):
             samples = FaceSamples(ctx, ctx.train_frames)
-        losses = app.fit(samples, steps=STEPS)
+        losses = _fit_with_room(app, samples, lambda: PlateAppearance(ctx, self.kind, base_img, res, proxy=self.proxy))
+        if losses is None:
+            app = PlateAppearance(ctx, self.kind, base_img, res, proxy=self.proxy)
+            losses = app.fit(samples, steps=STEPS)
         new = atlas.copy()
         new[y0:y0 + h, x0:x0 + w] = app.base_image()
         cv2.imwrite(str(self.art / "texture.jpg"), cv2.cvtColor(new, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
@@ -61,7 +88,10 @@ class _PlateVD(Candidate):
         (self.art / "state.json").write_text(json.dumps({k: v for k, v in st.items() if not isinstance(v, np.ndarray)}))
         shutil.copy2(ctx.base_run / "bundle" / "model.glb", self.art / "model.glb")
         d = app.delta.detach().cpu().numpy()
-        return {"pixels": int(len(samples.uv)), "frames": samples.n_frames, "steps": STEPS, "loss": losses,
+        extra = {"samples_on_gpu": samples.t is not None, "pixels_total": int(getattr(samples, "n_total", samples.n)),
+                 **({"pixels_kept": samples.subsampled} if samples.subsampled else {}),
+                 **({"probe_loss": app.probe_losses} if getattr(app, "probe_losses", None) else {})}
+        return {"pixels": int(samples.n), "frames": samples.n_frames, "steps": int(getattr(app, "steps_done", STEPS)), **extra, "loss": losses,
                 "frame_shift_mm_p50": round(float(np.median(np.linalg.norm(3 * np.tanh(d / 3), axis=1))), 3), "train_s": round(time.time() - t0, 1),
                 **({"environment": app.env_info} if getattr(app, "env_info", None) else {})}
 

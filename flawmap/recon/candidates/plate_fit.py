@@ -40,13 +40,16 @@ import numpy as np
 from ...anchor.parametric import CHARTS
 from ...texture.photometric import to_code, to_linear
 from ...utils.logging import get_logger
+from ...utils.speed import fast
 from ...utils.timing import STEPS
 from ..envmap import confidence, face_points, proxy_dirs, pull_push, support
 from ..render import PlateRaster
 
 log = get_logger("flawmap.recon")
 SH_RES = 2.0          # mm
-ENV_W, ENV_H = 64, 32
+# env128 (tried 2026-11-30, the 11-29 plan's E4): the reflection map at 128 x 64 instead of 64 x 32, the same
+# training cost (a lookup per pixel either way); the viewer reads the size from the manifest
+ENV_W, ENV_H = (128, 64) if fast("env128") else (64, 32)
 ROOM_MM = 2000.0      # starting radius of the room for the environment lookup
 ROOM_BOUNDS = (300.0, 50000.0)
 
@@ -72,9 +75,147 @@ def equirect_uv(w):
 
 class FaceSamples:
     """Every face pixel of the training frames: chart uv (mm), view dir and mirror dir (device frame),
-    the frame's code value (0-1) and whether it was clipped."""
+    the frame's code value (0-1) and whether it was clipped.
+
+    With ``fast("c1gpu")`` (2026-11-30) the pixels are gathered on the GPU (``recon.gpu``) and kept there
+    as torch tensors (``self.t``) for the training; the numpy arrays (``uv``, ``d`` ...) are then made
+    only when something asks for them. The numbers are those of the numpy path (``_gather_cpu``) up to
+    float rounding: a view or mirror direction may differ in its last float16 bit."""
+
+    GPU_BUDGET = 4.0e9      # bytes of samples kept on the GPU at most (25 B a pixel: about 160 M pixels)
 
     def __init__(self, ctx, frames: list[int]):
+        self.t = None
+        self.n_frames = len(frames)
+        self.subsampled = None
+        from ..gpu import cuda_ready
+
+        if cuda_ready("c1gpu", need_bytes=2_000_000_000):
+            try:
+                self._gather_gpu(ctx, frames)
+                log.info(f"[{ctx.rec}] face samples (GPU): {self.n} pixels from {len(frames)} frames"
+                         + (f", {self.subsampled} kept for training" if self.subsampled else ""))
+                return
+            except Exception as e:      # out of GPU memory, no warp: the numpy path below
+                log.warning(f"[{ctx.rec}] face samples on the GPU failed ({type(e).__name__}: {e}); numpy path")
+                self.t = None
+                import torch
+
+                torch.cuda.empty_cache()
+        self._gather_cpu(ctx, frames)
+
+    # numpy views of the GPU samples, made once when asked for (fill_env, the equality checks)
+    def _np(self, k: str) -> np.ndarray:
+        cache = self.__dict__.setdefault("_np_cache", {})
+        if k not in cache:
+            cache[k] = self.t[k].cpu().numpy()
+        return cache[k]
+
+    def __getattr__(self, k):
+        if k in ("uv", "d", "w", "y", "sat", "fid") and self.__dict__.get("t") is not None:
+            return self._np(k)
+        raise AttributeError(k)
+
+    @property
+    def n(self) -> int:
+        return int(self.t["uv"].shape[0]) if self.t is not None else len(self.uv)
+
+    def to_host(self) -> None:
+        """The samples moved off the GPU (the same arrays, as the numpy path keeps them): for a GPU other jobs
+        have filled (2026-11-30); training then draws its batches on the CPU as before."""
+        if self.__dict__.get("t") is None:
+            return
+        for k in ("uv", "d", "w", "y", "sat", "fid"):
+            self.__dict__[k] = self._np(k)
+        self.__dict__.pop("_np_cache", None)
+        self.t = None
+        from ...utils.gpu import release_cache
+
+        release_cache()
+
+    def _gather_gpu(self, ctx, frames: list[int]) -> None:
+        """``_gather_cpu`` on the GPU: the frames' hits, masks and pixels as torch tensors. The CPU work of a
+        frame (its JPEG, the plate's convex hull, the LiDAR resized to the view) runs in threads ahead of the
+        GPU; the occlusion masks are written to the context's cache as ``CaptureContext.occluded`` does."""
+        import cv2
+        import torch
+        from concurrent.futures import ThreadPoolExecutor
+
+        from ...utils.gpu import f64_to_f16
+        from ..context import plate_silhouette
+        from ..gpu import GpuPlate, occluded_gpu
+
+        dev = "cuda"
+        gp = GpuPlate(ctx.model, dev)
+        ci = CHARTS.index(ctx.face)
+        if ctx._sil_pts is None:
+            ctx.silhouette(ctx.view(frames[0]), 1.0)          # draws the hull points (CaptureContext.silhouette)
+        occ_dir = ctx.out / "ctx" / "occ"
+        occ_dir.mkdir(parents=True, exist_ok=True)
+
+        def prep(i: int):
+            v = ctx.view(i)
+            sil = plate_silhouette(ctx._sil_pts, v, -3.0)
+            img = ctx.image(i)
+            p = occ_dir / f"{i:05d}.png"
+            cached = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) > 0 if p.exists() else None
+            dep = None
+            if cached is None:
+                d, c = ctx.depth(i)
+                if d is not None:
+                    dep = (cv2.resize(d, (v.W, v.H), interpolation=cv2.INTER_NEAREST),
+                           cv2.resize(c, (v.W, v.H), interpolation=cv2.INTER_NEAREST))
+            return v, sil, img, cached, dep
+
+        def write_occ(p, occ):
+            cv2.imwrite(str(p), occ.astype(np.uint8) * 255)
+
+        cols = {k: [] for k in ("uv", "d", "w", "y", "sat", "fid")}
+        window = 12
+        with ThreadPoolExecutor(max_workers=6) as pool, ThreadPoolExecutor(max_workers=2) as writer:
+            futs = {k: pool.submit(prep, i) for k, i in enumerate(frames[:window])}
+            for k, i in enumerate(frames):
+                v, sil, img, cached, dep = futs.pop(k).result()
+                if k + window < len(frames):
+                    futs[k + window] = pool.submit(prep, frames[k + window])
+                h = gp.hits(v.K, v.W, v.H, v.T_cad_cam)
+                if cached is not None:
+                    occ = torch.from_numpy(cached).to(dev)
+                else:
+                    occ = occluded_gpu(ctx, i, v, h, dep)
+                    writer.submit(write_occ, occ_dir / f"{i:05d}.png", occ.cpu().numpy())
+                m = (h["chart"] == ci) & torch.from_numpy(sil).to(dev) & ~occ
+                d = h["to_cam"][m]
+                nrm = h["normal"][m]
+                s = (d[:, 0] * nrm[:, 0] + d[:, 1] * nrm[:, 1]) + d[:, 2] * nrm[:, 2]
+                w = (2 * s)[:, None] * nrm - d                  # mirror direction, as _gather_cpu
+                y = torch.from_numpy(img).to(dev)[m]
+                cols["uv"].append(h["uv"][m].to(torch.float32))
+                cols["d"].append(f64_to_f16(d))           # rounded once, as numpy's astype(np.float16)
+                cols["w"].append(f64_to_f16(w))
+                cols["y"].append(y)
+                cols["sat"].append((y >= 250).any(1))
+                cols["fid"].append(torch.full((int(y.shape[0]),), k, dtype=torch.int32, device=dev))
+                del h, d, nrm, w, y, m
+        # one field at a time, each list emptied as it is joined (as _gather_cpu)
+        n = sum(int(a.shape[0]) for a in cols["fid"])
+        keep = None
+        per_px = 8 + 6 + 6 + 3 + 1 + 4
+        if n * per_px > self.GPU_BUDGET:
+            # too many pixels to keep on the GPU: a fixed random share of them (changes the samples; recorded)
+            g = torch.Generator(device=dev).manual_seed(0)
+            keep = torch.sort(torch.randperm(n, generator=g, device=dev)[: int(self.GPU_BUDGET // per_px)]).values
+            self.subsampled = int(keep.shape[0])
+        self.t = {}
+        for key in ("uv", "d", "w", "y", "sat", "fid"):
+            a = torch.cat(cols[key])
+            cols[key].clear()
+            self.t[key] = a[keep] if keep is not None else a
+            del a
+        self.n_total = n
+        torch.cuda.empty_cache()
+
+    def _gather_cpu(self, ctx, frames: list[int]) -> None:
         raster = PlateRaster(ctx.model)
         ci = CHARTS.index(ctx.face)
         uvs, ds, ws, ys, sats, fid = [], [], [], [], [], []
@@ -101,6 +242,7 @@ class FaceSamples:
         self.sat = np.concatenate(sats); sats.clear()
         self.fid = np.concatenate(fid); fid.clear()
         self.n_frames = len(frames)
+        self.n_total = len(self.uv)
         log.info(f"[{ctx.rec}] face samples: {len(self.uv)} pixels from {len(frames)} frames")
 
 
@@ -213,33 +355,61 @@ class PlateAppearance:
     def fit(self, samples: FaceSamples, steps: int = 4000, batch: int = 600_000, seed: int = 0) -> list[float]:
         import torch
 
+        from ...utils.speed import fast
+
         dev = self.dev
         self.delta = torch.nn.Parameter(torch.zeros(samples.n_frames, 2, device=dev))
         opt = torch.optim.Adam([{"params": self._base_params(), "lr": 2e-2 if self.G is None else 1e-2}, {"params": [self.delta], "lr": 1e-2},
                                 {"params": self._view_params(), "lr": 1e-2}])
-        uv, d, w = (torch.from_numpy(a) for a in (samples.uv, samples.d, samples.w))
-        y = torch.from_numpy(samples.y)
-        sat = torch.from_numpy(samples.sat)
-        fid = torch.from_numpy(samples.fid)
-        g = torch.Generator().manual_seed(seed)
-        n = len(uv)
+        on_gpu = samples.t is not None and str(dev).startswith("cuda")
+        if on_gpu:
+            # the samples are on the GPU already (FaceSamples, c1gpu): random pixels are drawn there, so no
+            # step waits for a CPU gather and copy (the GPU was 32-41 % busy that way, 2026-11-29)
+            uv, d, w, y, sat, fid = (samples.t[k] for k in ("uv", "d", "w", "y", "sat", "fid"))
+            g = torch.Generator(device=dev).manual_seed(seed)
+        else:
+            uv, d, w = (torch.from_numpy(a) for a in (samples.uv, samples.d, samples.w))
+            y = torch.from_numpy(samples.y)
+            sat = torch.from_numpy(samples.sat)
+            fid = torch.from_numpy(samples.fid)
+            g = torch.Generator().manual_seed(seed)
+        n = int(uv.shape[0])
+        # early stop (c1early): every 100 steps the loss on a fixed set of 2 M pixels; stop once 500 steps have
+        # bettered it by less than 0.2 % of itself (at least 1,000 steps). On cc53 (2026-11-30) that loss fell
+        # 2 % from step 1,000 to 1,500, 0.3 % to 2,000, 0.11 % to 2,500 and 0.22 % in all from 2,000 to 4,000.
+        early = fast("c1early")
+        probe = torch.randint(0, n, (min(2_000_000, n),), generator=g, device=uv.device) if early else None
+        probe_hist: list[float] = []
+        self.steps_done = steps
         losses = []
         t_train = time.perf_counter()
-        for step in range(steps):
-            idx = torch.randint(0, n, (min(batch, n),), generator=g)
+
+        def pixels(idx):
             f = fid[idx].to(dev).long()
             u = uv[idx].to(dev) + 3.0 * torch.tanh(self.delta[f] / 3.0)
             pred = self.predict(u, d[idx].to(dev).float(), w[idx].to(dev).float())
             pc = _code(pred)
             tgt = y[idx].to(dev).float() / 255.0
             s = sat[idx].to(dev)[:, None]
-            err = torch.where(s, torch.relu(tgt - pc), (pc - tgt).abs())
+            return torch.where(s, torch.relu(tgt - pc), (pc - tgt).abs())
+
+        for step in range(steps):
+            idx = torch.randint(0, n, (min(batch, n),), generator=g, device=uv.device)
+            err = pixels(idx)
             loss = err.mean() + self.regulariser()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             if step % 500 == 0 or step == steps - 1:
                 losses.append(round(float(loss.item()), 5))
+            if early and step % 100 == 99:
+                with torch.no_grad():
+                    probe_hist.append(float(torch.cat([pixels(probe[a:a + 600_000]).flatten() for a in range(0, len(probe), 600_000)]).mean()))
+                if step + 1 >= 1000 and len(probe_hist) > 5 and probe_hist[-6] - probe_hist[-1] < 2e-3 * probe_hist[-1]:
+                    self.steps_done = step + 1
+                    losses.append(round(float(loss.item()), 5))
+                    break
+        self.probe_losses = [round(v, 6) for v in probe_hist]
         STEPS.add("c1_train", time.perf_counter() - t_train)
         if self.kind == "srm":
             with STEPS("c1_env"):
@@ -253,14 +423,19 @@ class PlateAppearance:
         import torch.nn.functional as F
 
         qs = []
+        gpu = samples.t is not None
         with torch.no_grad():
-            for k in range(0, len(samples.uv), 2_000_000):
+            for k in range(0, samples.n, 2_000_000):
                 sl = slice(k, k + 2_000_000)
-                uv = torch.from_numpy(samples.uv[sl]).to(self.dev)
+                if gpu:
+                    uv_s, f_s, w_s = samples.t["uv"][sl], samples.t["fid"][sl], samples.t["w"][sl]
+                else:
+                    uv_s, f_s, w_s = (torch.from_numpy(a[sl]) for a in (samples.uv, samples.fid, samples.w))
+                uv = uv_s.to(self.dev)
                 if self.delta is not None:
-                    f = torch.from_numpy(samples.fid[sl]).to(self.dev).long()
+                    f = f_s.to(self.dev).long()
                     uv = uv + 3.0 * torch.tanh(self.delta[f] / 3.0)
-                q = self.lookup_dirs(uv, torch.from_numpy(samples.w[sl]).to(self.dev).float())
+                q = self.lookup_dirs(uv, w_s.to(self.dev).float())
                 qs.append(q.cpu().numpy().astype(np.float32))
             L = F.softplus(self.L.detach())[0].permute(1, 2, 0).cpu().numpy()
         n = support(np.concatenate(qs), samples.fid, ENV_H, ENV_W)

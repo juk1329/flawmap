@@ -224,13 +224,17 @@ def write_glb(model: DeviceModel, path: Path) -> None:
     mesh.export(str(path), file_type="glb")
 
 
-def transcode_for_browser(src: Path, dst: Path, height: int = 720) -> None:
+def browser_cmd(src: Path, dst: Path, height: int = 720) -> list[str]:
+    """The ffmpeg command of ``transcode_for_browser``."""
     import imageio_ffmpeg
 
     exe = imageio_ffmpeg.get_ffmpeg_exe()
-    cmd = [exe, "-y", "-hide_banner", "-loglevel", "error", "-noautorotate", "-i", str(src), "-vf", f"scale=-2:{height}",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "veryfast", "-movflags", "+faststart", "-an", str(dst)]
-    subprocess.run(cmd, check=True)
+    return [exe, "-y", "-hide_banner", "-loglevel", "error", "-noautorotate", "-i", str(src), "-vf", f"scale=-2:{height}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "veryfast", "-movflags", "+faststart", "-an", str(dst)]
+
+
+def transcode_for_browser(src: Path, dst: Path, height: int = 720) -> None:
+    subprocess.run(browser_cmd(src, dst, height), check=True)
 
 
 def save_png(img: np.ndarray, path: Path) -> None:

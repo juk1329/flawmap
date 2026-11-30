@@ -39,13 +39,22 @@ def make(run: Path, work: Path, out: Path, pass_index: int) -> None:
 
 
 def compare(a: Path, b: Path) -> int:
+    """Field by field: the same bits, or (2026-11-30, the GPU samples) how many elements differ and by how much."""
     za, zb = np.load(a), np.load(b)
     ok = True
     for k in FIELDS + ("support",):
         x, y = za[k], zb[k]
         same = x.shape == y.shape and x.dtype == y.dtype and np.array_equal(x, y)
         ok &= same
-        print(f"{k:8s} {str(x.shape):18s} {x.dtype}  {'same' if same else 'DIFFERENT'}")
+        note = ""
+        if not same and x.shape == y.shape:
+            xf, yf = x.astype(np.float64), y.astype(np.float64)
+            diff = xf != yf
+            note = (f"  {int(diff.sum())} of {diff.size} elements differ ({diff.mean():.2e}), "
+                    f"max |diff| {float(np.abs(xf - yf).max()):.3g}")
+        elif not same:
+            note = f"  shapes {x.shape} vs {y.shape}"
+        print(f"{k:8s} {str(x.shape):18s} {x.dtype}  {'same' if same else 'DIFFERENT'}{note}")
     print("ALL SAME" if ok else "DIFFERENT")
     return 0 if ok else 1
 

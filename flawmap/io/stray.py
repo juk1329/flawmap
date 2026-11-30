@@ -21,6 +21,7 @@ import numpy as np
 
 from ..geometry.camera import Camera
 from ..geometry.transforms import make_T
+from ..utils.speed import fast
 
 # Stray Scanner's odometry.csv already stores world <- camera in the OpenCV convention (x right,
 # y down, z forward), not ARKit's camera axes (y up, z back). Checked on two real iPhone recordings
@@ -131,11 +132,30 @@ def iter_frames(video: str | Path, indices: list[int] | None = None, scale: floa
         w, h = int(round(w * scale)), int(round(h * scale))
     exe = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-noautorotate", "-i", str(video), "-vsync", "0"]
+    # decodesel (2026-11-30): with ``indices``, ffmpeg's select filter passes only those frames on after decoding,
+    # so the others are not converted to RGB and sent through the pipe (8 MB each at 1920 x 1440; the keyframes
+    # are 141 of 913 frames, the decomposition's owners about 80). The same decoder and conversion: the same pixels
+    sel = sorted(want) if (want and fast("decodesel")) else None
+    vf = [f"select='{'+'.join(f'eq(n{chr(92)},{i})' for i in sel)}'"] if sel else []
     if scale != 1.0:
-        cmd += ["-vf", f"scale={w}:{h}:flags=area"]
+        vf.append(f"scale={w}:{h}:flags=area")
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
     cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 3 * 2)
     n = w * h * 3
+    if sel:
+        try:
+            for i in sel:
+                buf = p.stdout.read(n)
+                if len(buf) < n:
+                    break
+                yield i, np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+        finally:
+            p.stdout.close()
+            p.kill()
+            p.wait()
+        return
     i = 0
     last = max(want) if want else None
     try:

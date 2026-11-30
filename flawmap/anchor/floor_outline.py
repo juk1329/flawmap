@@ -61,9 +61,14 @@ def _project_plane(frames, cams, T_world_cam, ids, z, x0, y0, res, nx, ny, scale
     return np.stack(out)
 
 
-def _rr_mask(shape, cx, cy, ang, L, W, r):
+def _rr_mask(shape, cx, cy, ang, L, W, r, box=None):
+    """The rounded rectangle as a mask of ``shape``; with ``box`` (r0, r1, c0, c1) only that block of it,
+    each pixel the same as in the whole mask."""
     a = np.radians(ang)
-    yy, xx = np.mgrid[0:shape[0], 0:shape[1]].astype(np.float32)
+    if box is None:
+        yy, xx = np.mgrid[0:shape[0], 0:shape[1]].astype(np.float32)
+    else:
+        yy, xx = np.mgrid[box[0]:box[1], box[2]:box[3]].astype(np.float32)
     dx, dy = xx - cx, yy - cy
     u = dx * np.cos(a) + dy * np.sin(a)
     v = -dx * np.sin(a) + dy * np.cos(a)
@@ -74,7 +79,24 @@ def _rr_mask(shape, cx, cy, ang, L, W, r):
 
 def _fit_rounded_rect(mask: np.ndarray, p0: dict, keys=("cx", "cy", "ang", "L", "W", "r")) -> tuple[dict, float]:
     """Coordinate search over ``keys`` of centre, angle, size and corner radius (pixels) maximising IoU."""
+    from ..utils.speed import fast
+
+    box = fast("rrbox")
+    total = int(mask.sum())
+
     def iou(p):
+        if box:
+            # rrbox (2026-11-30): the rectangle lies inside the circle through its corners, so outside that
+            # circle's square (2 px spare) it adds nothing; intersection and union counted there, the same
+            # integers as over the whole grid (an iPad's footprint fills ~40 % of the 920 x 920 grid)
+            R = float(np.hypot(abs(p["L"]) / 2, abs(p["W"]) / 2)) + 2.0
+            r0, r1 = max(0, int(np.floor(p["cy"] - R))), min(mask.shape[0], int(np.ceil(p["cy"] + R)) + 1)
+            c0, c1 = max(0, int(np.floor(p["cx"] - R))), min(mask.shape[1], int(np.ceil(p["cx"] + R)) + 1)
+            if r0 >= r1 or c0 >= c1:
+                return 0 / max(total, 1)
+            m = _rr_mask(mask.shape, **p, box=(r0, r1, c0, c1))
+            inter = int((m & mask[r0:r1, c0:c1]).sum())
+            return inter / max(total + int(m.sum()) - inter, 1)
         m = _rr_mask(mask.shape, **p)
         return (m & mask).sum() / max((m | mask).sum(), 1)
 
@@ -100,9 +122,26 @@ def _fit_rounded_rect(mask: np.ndarray, p0: dict, keys=("cx", "cy", "ang", "L", 
 def _hp_spread(frames, cams, T_world_cam, ids, z, x0, y0, res, n, scale) -> np.ndarray:
     """Per-pixel spread across views of high-passed grey samples of the plane at height ``z``: low
     where the plane holds a texture that really lies at that height."""
-    g = _project_plane(frames, cams, T_world_cam, ids, z, x0, y0, res, n, n, scale).mean(-1)
-    out = []
-    for s in g:
+    g = None
+    on = _locate_gpu()
+    if on:
+        try:
+            from .gpu_locate import plane_grey_gpu
+
+            g = plane_grey_gpu(frames, cams, T_world_cam, ids, z, x0, y0, res, n, n, scale)
+        except Exception as e:  # pragma: no cover - GPU trouble: the numpy path below
+            import logging
+
+            logging.getLogger("flawmap").warning(f"locategpu: plane samples on the CPU ({type(e).__name__}: {e})")
+            g = None
+        finally:
+            from ..utils.gpu import release_cache
+
+            release_cache()
+    if g is None:
+        g = _project_plane(frames, cams, T_world_cam, ids, z, x0, y0, res, n, n, scale).mean(-1)
+
+    def one(s):
         # normalised blur over the view's own pixels only, and nothing near the image border:
         # blurring a zero-filled outside turned every frame edge into a bright line (2026-11-17)
         v = np.isfinite(s).astype(np.float32)
@@ -111,9 +150,30 @@ def _hp_spread(frames, cams, T_world_cam, ids, z, x0, y0, res, n, scale) -> np.n
         with np.errstate(all="ignore"):
             hp = f - cv2.GaussianBlur(f * v, (0, 0), 3.0) / bv
         hp[bv < 0.98] = np.nan
-        out.append(hp)
+        return hp
+
+    if on:
+        # the views' blurs in threads (OpenCV lets go of the GIL), each the same arrays, kept in order
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(8) as pool:
+            out = list(pool.map(one, g))
+    else:
+        out = [one(s) for s in g]
     with np.errstate(all="ignore"):
         return np.nanstd(np.stack(out), 0)
+
+
+def _locate_gpu() -> bool:
+    """The locate's grid projections on the GPU (``locategpu``, 2026-11-30): switched on, CUDA, and Triton
+    kernels that reproduce numpy's products here (``utils.exact_gpu.ready``)."""
+    from ..utils.gpu import cuda_ready
+
+    if not cuda_ready("locategpu", 1_000_000_000):
+        return False
+    from ..utils.exact_gpu import ready
+
+    return ready()
 
 
 def _device_mask(M: np.ndarray, valid: np.ndarray, exclude: np.ndarray | None = None) -> np.ndarray:

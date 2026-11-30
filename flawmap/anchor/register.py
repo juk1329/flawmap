@@ -33,6 +33,7 @@ from scipy.optimize import least_squares
 from ..geometry.camera import Camera
 from ..geometry.transforms import inv_T, se3_exp
 from ..surface.raycast import RaycastScene
+from ..utils.speed import fast
 from .parametric import DeviceModel
 
 
@@ -94,23 +95,10 @@ def silhouette_points(scene_cad: RaycastScene, cam: Camera, T_cad_cam: np.ndarra
     normal at full resolution (hit -> miss), so the 3D point is the grazing point itself and not a
     surface point up to a few pixels inside the contour (that bias gave 0.19 mm / 0.07 deg pose
     errors on the synthetic captures)."""
-    c = cam.scaled(scale)
-    m = scene_cad.cast_hit(c, T_cad_cam, step=1).astype(np.uint8)
-    if m.sum() < 50:
+    start = _contour_start(scene_cad, cam, T_cad_cam, scale, every)
+    if start is None:
         return np.zeros((0, 3)), np.zeros((0, 2))
-    border = m & (1 - cv2.erode(m, np.ones((3, 3), np.uint8)))
-    blur = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.5)
-    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
-    vs, us = np.nonzero(border)
-    keep = (np.arange(len(vs)) % every) == 0
-    vs, us = vs[keep], us[keep]
-    n = -np.stack([gx[vs, us], gy[vs, us]], axis=1)
-    nn = np.linalg.norm(n, axis=1)
-    ok = nn > 1e-3
-    vs, us, n = vs[ok], us[ok], n[ok] / nn[ok, None]
-    # full-resolution pixel of the (inside) contour pixel centre
-    q = np.stack([(us + 0.5) / scale - 0.5, (vs + 0.5) / scale - 0.5], axis=1)
+    q, n = start
     lo = np.full(len(q), -1.0 / scale)          # inside
     hi = np.full(len(q), 2.0 / scale)           # outside
     hit_lo, X = cast_pixels(scene_cad, cam, T_cad_cam, q + lo[:, None] * n)
@@ -123,6 +111,97 @@ def silhouette_points(scene_cad: RaycastScene, cam: Camera, T_cad_cam: np.ndarra
         hi = np.where(hm, hi, mid)
         X = np.where(hm[:, None], Xm, X)
     return X[valid], n[valid]
+
+
+def _contour_start(scene_cad: RaycastScene, cam: Camera, T_cad_cam: np.ndarray, scale: float, every: int):
+    """The start of ``silhouette_points``: the contour pixels of the model's half-resolution mask, as
+    full-resolution pixel positions ``q`` with outward image normals ``n``; None for a view that sees
+    too little of the model."""
+    c = cam.scaled(scale)
+    m = scene_cad.cast_hit(c, T_cad_cam, step=1).astype(np.uint8)
+    if m.sum() < 50:
+        return None
+    border = m & (1 - cv2.erode(m, np.ones((3, 3), np.uint8)))
+    blur = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 1.5)
+    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+    if fast("silbatch"):
+        # the same pixels in the same (row-major) order as np.nonzero, some ten times faster
+        pts = cv2.findNonZero(border)
+        pts = np.zeros((0, 2), np.int64) if pts is None else pts.reshape(-1, 2).astype(np.int64)
+        vs, us = pts[:, 1], pts[:, 0]
+    else:
+        vs, us = np.nonzero(border)
+    keep = (np.arange(len(vs)) % every) == 0
+    vs, us = vs[keep], us[keep]
+    n = -np.stack([gx[vs, us], gy[vs, us]], axis=1)
+    nn = np.linalg.norm(n, axis=1)
+    ok = nn > 1e-3
+    vs, us, n = vs[ok], us[ok], n[ok] / nn[ok, None]
+    # full-resolution pixel of the (inside) contour pixel centre
+    q = np.stack([(us + 0.5) / scale - 0.5, (vs + 0.5) / scale - 0.5], axis=1)
+    return q, n
+
+
+def _cast_pixels_many(scene_cad: RaycastScene, queries: list) -> list:
+    """``cast_pixels`` for several (cam, T_cad_cam, uv) at once: each query's rays are built by
+    ``cast_pixels``' own expressions, all go to the GPU in one call, and each query's (hit, point) is
+    made from its own slice as ``cast_pixels`` makes it. A ray's answer does not depend on the others."""
+    parts = []
+    for cam, T_cad_cam, uv in queries:
+        d = cam.ray_dirs_cam(uv[:, 0], uv[:, 1])
+        d = d / np.linalg.norm(d, axis=1, keepdims=True) @ T_cad_cam[:3, :3].T
+        parts.append((np.broadcast_to(T_cad_cam[:3, 3], d.shape), d))
+    if not parts:
+        return []
+    t, _, _, hit = scene_cad._cast(np.concatenate([o for o, _ in parts]), np.concatenate([d for _, d in parts]))
+    out, a = [], 0
+    for o, d in parts:
+        b = a + len(d)
+        h = hit[a:b]
+        out.append((h, o + d * np.where(h, t[a:b], 0.0)[:, None]))
+        a = b
+    return out
+
+
+def silhouette_points_many(scene_cad: RaycastScene, items: list, scale: float = 0.5, every: int = 3,
+                           bisect: int = 7) -> list:
+    """``silhouette_points`` of many views, [(cam, T_cad_cam), ...] -> [(X, n2), ...], the same arrays
+    bit for bit (``silbatch``, 2026-11-30). The bisection's casts of all views go to the GPU together:
+    nine calls in all instead of nine per view (a call of a few hundred rays cost about 1.1 ms of
+    overhead, some 16 s of an iPad inspection)."""
+    if not fast("silbatch") or getattr(scene_cad, "_warp", None) is None:
+        return [silhouette_points(scene_cad, c, T, scale, every, bisect) for c, T in items]
+    starts = [_contour_start(scene_cad, c, T, scale, every) for c, T in items]
+    live = [k for k, st in enumerate(starts) if st is not None]
+    if not live:
+        return [(np.zeros((0, 3)), np.zeros((0, 2))) for _ in items]
+
+    def cast_at(*offsets: dict) -> list:
+        qs = [(items[k][0], items[k][1], starts[k][0] + offs[k][:, None] * starts[k][1]) for offs in offsets for k in live]
+        res = _cast_pixels_many(scene_cad, qs)
+        return [dict(zip(live, res[j * len(live):(j + 1) * len(live)])) for j in range(len(offsets))]
+
+    lo = {k: np.full(len(starts[k][0]), -1.0 / scale) for k in live}       # inside
+    hi = {k: np.full(len(starts[k][0]), 2.0 / scale) for k in live}        # outside
+    r_lo, r_hi = cast_at(lo, hi)
+    X = {k: r_lo[k][1] for k in live}
+    valid = {k: r_lo[k][0] & ~r_hi[k][0] for k in live}
+    for _ in range(bisect):
+        mid = {k: 0.5 * (lo[k] + hi[k]) for k in live}
+        r, = cast_at(mid)
+        for k in live:
+            hm, Xm = r[k]
+            lo[k] = np.where(hm, mid[k], lo[k])
+            hi[k] = np.where(hm, hi[k], mid[k])
+            X[k] = np.where(hm[:, None], Xm, X[k])
+    out = []
+    for k, st in enumerate(starts):
+        if st is None:
+            out.append((np.zeros((0, 3)), np.zeros((0, 2))))
+        else:
+            out.append((X[k][valid[k]], st[1][valid[k]]))
+    return out
 
 
 def match_edges(gx: np.ndarray, gy: np.ndarray, p: np.ndarray, n2: np.ndarray, search: float,
@@ -198,9 +277,8 @@ def register_device(model: DeviceModel, frames: dict[int, np.ndarray], cams: dic
         data, mdata = [], []
         unmatched = 0           # views whose outline met no image edge within S px (blur, glare, a low-contrast floor)
         wm = mask_weight_for(S, mask_weight) if fields else 0.0
-        for i in views:
-            T_cad_cam = inv_T(T) @ T_world_cam[i]
-            X, n2 = silhouette_points(scene, cams[i], T_cad_cam)
+        sils = silhouette_points_many(scene, [(cams[i], inv_T(T) @ T_world_cam[i]) for i in views])
+        for i, (X, n2) in zip(views, sils):
             if len(X) == 0:
                 continue
             if len(X) > max_points_per_view:
@@ -292,9 +370,9 @@ def edge_residuals(model: DeviceModel, frames: dict[int, np.ndarray], cams: dict
     scene = RaycastScene(model.mesh, None)
     out = []
     rng = np.random.default_rng(1)
-    for i in (views or sorted(frames)):
-        T_cad_cam = inv_T(T_world_cad) @ T_world_cam[i]
-        X, n2 = silhouette_points(scene, cams[i], T_cad_cam, every=every)
+    views = list(views or sorted(frames))
+    sils = silhouette_points_many(scene, [(cams[i], inv_T(T_world_cad) @ T_world_cam[i]) for i in views], every=every)
+    for i, (X, n2) in zip(views, sils):
         if len(X) == 0:
             continue
         if len(X) > max_points_per_view:

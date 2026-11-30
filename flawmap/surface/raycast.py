@@ -20,6 +20,7 @@ import numpy as np
 from ..geometry.camera import Camera
 from ..geometry.mesh_io import LabeledMesh
 from ..geometry.transforms import apply_T
+from ..utils.speed import fast
 
 _MAX_RAYS_PER_CALL = 8_000_000
 
@@ -140,6 +141,10 @@ class RaycastScene:
         and the per-ray origins took about half of each cast (1,710 casts, ~165 s of a 550 s iPad run).
         The rays are computed by the same expressions as in ``cast`` and go to the same query, so the
         mask is the same bit for bit (``tests/unit/test_speed_exact.py``)."""
+        if self._warp is not None and fast("hitgpu"):
+            hit = self._warp.cast_hit_cam(cam, np.asarray(T_world_cam), step)
+            if hit is not None:
+                return hit
         d_unit, shape, _ = unit_rays(cam, step)
         d_w = d_unit @ np.asarray(T_world_cam)[:3, :3].T
         o = np.asarray(T_world_cam)[:3, 3]

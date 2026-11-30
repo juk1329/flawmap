@@ -1,5 +1,6 @@
 """How far a run's fitted plate is from the item the LiDAR saw, and what that does to the texture
-(the non-plate diagnosis of 2026-11-26).
+(the non-plate diagnosis of 2026-11-26; also a check of how well a plate-shaped item fits its plate,
+e.g. the curved glass edges of a Galaxy).
 
     python scripts/diag/shape_diag.py <run dir> [--pass NAME] [--out DIR] [--frames 6]
 
@@ -68,7 +69,7 @@ def main() -> None:
     root = root if root.is_absolute() else repo_root() / root
     out = Path(a.out) if a.out else run / "diag" / p["name"]
     out.mkdir(parents=True, exist_ok=True)
-    model = model_of_run(rep, run)
+    model = model_of_run(rep)
     cap = read_stray(root)
     poses = json.loads((run / "passes" / p["name"] / "poses.json").read_text())
     reg = json.loads((run / "passes" / p["name"] / "registration.json").read_text())
@@ -95,8 +96,7 @@ def main() -> None:
     P0 = GX[..., None] * e1 + GY[..., None] * e2 + (top + 40.0) * up
     dist = scene.first_hit_distance(P0.reshape(-1, 3), np.ascontiguousarray(np.broadcast_to(-up, (n * n, 3))))
     inside = np.isfinite(dist).reshape(n, n)
-    # the model's own surface height (seen from above) over the top: 0 everywhere on a plate's flat top,
-    # the shape itself for the capture's mesh (--shape mesh)
+    # the model's own surface height (seen from above) over the top: 0 everywhere on a plate's flat top
     surf = np.where(inside, 40.0 - dist.reshape(n, n), np.nan)
     # --- LiDAR points of the keyframes in the plate frame
     cells, vals = [], []

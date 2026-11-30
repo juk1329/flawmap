@@ -7,8 +7,30 @@ and the realistic view only had one number per face.
 """
 from __future__ import annotations
 
+import sys
 import time
 from contextlib import contextmanager
+
+
+def gpu_sync() -> None:
+    """Wait for queued GPU work, so its time lands in the step that queued it (2026-11-29: the GPU ports
+    queue kernels asynchronously). Only when torch is already loaded and CUDA is in use; no result changes."""
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+
+
+def gpu_note(key: str) -> None:
+    """With ``FLAWMAP_GPU_LOG`` set: this process's GPU memory after step ``key`` (tensors alive and torch's
+    cache), to find what keeps memory between steps (2026-11-30)."""
+    import os
+
+    torch = sys.modules.get("torch")
+    if os.environ.get("FLAWMAP_GPU_LOG") and torch is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+        import logging
+
+        logging.getLogger("flawmap").info(f"gpu memory after {key}: {torch.cuda.memory_allocated() / 1e9:.2f} GB in tensors, "
+                                          f"{torch.cuda.memory_reserved() / 1e9:.2f} GB held")
 
 
 class Times:
@@ -19,11 +41,14 @@ class Times:
 
     @contextmanager
     def __call__(self, key: str):
+        gpu_sync()
         t0 = time.perf_counter()
         try:
             yield
         finally:
+            gpu_sync()
             self.add(key, time.perf_counter() - t0)
+            gpu_note(key)
 
     def add(self, key: str, seconds: float) -> None:
         self.s[key] = round(self.s.get(key, 0.0) + float(seconds), 2)

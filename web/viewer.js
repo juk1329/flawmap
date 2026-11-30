@@ -431,10 +431,8 @@ function featherMap() {
 }
 {
   const W2 = data.device.width_mm / 2, L2 = data.device.length_mm / 2, T2 = data.device.thickness_mm / 2;
-  // the patches lie on flat faces at +-T/2; the capture's own mesh (flawmap run --shape mesh) has none
-  const flatFaces = !(data.processing && data.processing.anchor === 'mesh');
   for (const d of defects) {
-    if (!flatFaces || !d.zoom || (d.chart !== 'screen' && d.chart !== 'back')) continue;
+    if (!d.zoom || (d.chart !== 'screen' && d.chart !== 'back')) continue;
     const [u0, v0, u1, v1] = d.zoom.uv_box;
     const lift = 0.06;   // mm above the face, against z-fighting
     const P = (u, v) => (d.chart === 'screen' ? [u - W2, L2 - v, T2 + lift] : [W2 - u, L2 - v, -T2 - lift]).map((x) => x * 0.001);

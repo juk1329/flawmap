@@ -49,7 +49,7 @@ from pathlib import Path
 import numpy as np
 
 from .c2_ulr import (BETA_NO_VAL, FADE, FADE_NO_VAL, JUMP_LIMIT, MIN_VIEW_SEP_DEG, N_VIEWS, RES, C2ULR, feather_mm, FaceGrid, feathered_alpha, pick_frames, rectified_frames,
-                     choose_sep, stored_views_choice, turn_jump, views_for_sep, write_view)
+                     choose_sep, rectified_frames_threaded, stored_views_choice, turn_jump, views_for_sep, write_view)
 from ...utils.speed import fast
 from ...utils.timing import STEPS as STEP_TIMES
 from .plate_vd import C1SRM
@@ -83,7 +83,8 @@ class C7Hybrid(C2ULR):
         sel = fg.inside
         uv, P = fg.uv[sel], fg.P[sel]
         meta = []
-        for i, rect, valid, shift in rectified_frames(ctx, fg, pick):
+
+        def residual_view(i, rect, valid, shift):
             c = ctx.T_cad_cam[i][:3, 3]
             d = c[None, :] - P
             d /= np.linalg.norm(d, axis=1, keepdims=True)
@@ -93,10 +94,28 @@ class C7Hybrid(C2ULR):
             g = np.clip(np.median(rect[valid] / np.maximum(pred[valid], 1e-3), axis=0), *GAIN_RANGE)
             res = rect / g - pred
             m = {"frame": int(i), "center_mm": c.tolist(), "gain": [round(float(x), 4) for x in g], "shift_mm": shift,
-                 "valid": round(float(valid.sum() / fg.inside.sum()), 3), "residual_mad": round(float(np.median(np.abs(res[valid]))), 4),
-                 "file": f"views/{len(meta):03d}.webp"}
-            write_view(self.art / m["file"], 0.5 + 0.5 * res, feathered_alpha(valid, fg.inside, feather_mm=feather_mm(ctx.model)))
-            meta.append(m)
+                 "valid": round(float(valid.sum() / fg.inside.sum()), 3), "residual_mad": round(float(np.median(np.abs(res[valid]))), 4)}
+            return m, 0.5 + 0.5 * res, feathered_alpha(valid, fg.inside, feather_mm=feather_mm(ctx.model))
+
+        if fast("c7viewthreads"):
+            # each picked frame's rectification, residual and alpha in threads while this thread decodes;
+            # the files are numbered in pick order as in the loop below, so the views are the same files
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=3) as writer:
+                writes = []
+                for i, (m, rgb01, alpha) in rectified_frames_threaded(ctx, fg, pick, residual_view):
+                    m["file"] = f"views/{len(meta):03d}.webp"
+                    writes.append(writer.submit(write_view, self.art / m["file"], rgb01, alpha))
+                    meta.append(m)
+                for f in writes:
+                    f.result()
+        else:
+            for i, rect, valid, shift in rectified_frames(ctx, fg, pick):
+                m, rgb01, alpha = residual_view(i, rect, valid, shift)
+                m["file"] = f"views/{len(meta):03d}.webp"
+                write_view(self.art / m["file"], rgb01, alpha)
+                meta.append(m)
         info = {"chart": ctx.face, "res_mm": RES, "shape": list(fg.shape), "views": meta, "fade_deg": list(FADE), "feather_mm": round(feather_mm(ctx.model), 2),
                 "residual": {"offset": 0.5, "scale": 0.5, "base": "c1"}}
         info["active_views"], info["cover_views"] = stored_views_choice(self.art, meta)
@@ -124,8 +143,13 @@ class C7Hybrid(C2ULR):
 
         def grid(sep):
             self.active, self.fixed = views_for_sep(self.vdirs, self.cover, quality, sep)
-            settings = [(fd, b) for fd in (FADES if self.ctx.val_frames else ()) for b in BETAS]
-            if fast("c7grid"):
+            # c7beta05 (tried 2026-11-30): beta held at 0.5 and only the fade chosen. Beta 0 never won (2026-11-19)
+            # and 0.5 / 1 differed by 0.0005-0.0065 dB on cc53; a third of the renders to score
+            betas = (BETA_NO_VAL,) if fast("c7beta05") else BETAS
+            settings = [(fd, b) for fd in (FADES if self.ctx.val_frames else ()) for b in betas]
+            if settings and self._gpu_ok():
+                scores = self.grid_gpu(settings, self.ctx.val_frames)
+            elif fast("c7grid"):
                 scores = self.grid_psnr_g(settings, self.ctx.val_frames)
             else:
                 scores = []
@@ -143,7 +167,7 @@ class C7Hybrid(C2ULR):
         with STEP_TIMES("c7_grid"):
             grid(0.0)
         with STEP_TIMES("c7_turntable"):
-            jump = turn_jump(self)
+            jump = self.turn_jump_gpu() if self._gpu_ok() else turn_jump(self)
         sep = 0.0
         if jump > JUMP_LIMIT:
             with STEP_TIMES("c7_grid_sep"):
@@ -188,6 +212,48 @@ class C7Hybrid(C2ULR):
                 corr = 0.0
             rgb[m] = np.clip(base + share[:, None] * ((ulr - self.r_off) / self.r_scale - corr), 0, 1)
         return rgb, h.hit.astype(np.float32)
+
+    # ------------------------------------------------------------------ the choice of settings on the GPU
+    # GUARD_DB: when the best two settings' validation scores are this close, the GPU's float rounding could
+    # decide; those settings are scored again by the numpy renders. GUARD_JUMP: the same for the turntable
+    # jump near JUMP_LIMIT. Measured on cc53 (2026-11-30, scripts/timing/check_c7_gpu.py): renders within
+    # 7e-7 of the numpy ones, psnr_g within 2e-6 dB. The scores are rounded to 1e-4 dB (grid_psnr_g), so a
+    # rounding step can still turn on such a difference: GUARD_DB covers one step. (At 0.001 dB the guard
+    # fired on real near-ties, 0.0005 dB apart on cc53, and the numpy renders cost about 25 s.)
+    GUARD_DB = 1.5e-4
+    GUARD_JUMP = 0.01
+
+    def _gpu_ok(self) -> bool:
+        from ..gpu import cuda_ready
+
+        return cuda_ready("c7gpu", need_bytes=1_500_000_000)
+
+    def grid_gpu(self, settings: list, frames: list[int]) -> list:
+        """``grid_psnr_g`` with the renders on the GPU (``recon.gpu_c7``); where the two best are within
+        GUARD_DB, those two are scored again by ``grid_psnr_g`` so float rounding cannot pick between them."""
+        from ..gpu_c7 import grid_psnr_g_gpu
+
+        scores = grid_psnr_g_gpu(self, settings, frames)
+        ok = [k for k, v in enumerate(scores) if v is not None]
+        if len(ok) >= 2:
+            top = sorted(ok, key=lambda k: -scores[k])[:2]
+            if scores[top[0]] - scores[top[1]] < self.GUARD_DB:
+                again = self.grid_psnr_g([settings[k] for k in top], frames)
+                for k, v in zip(top, again):
+                    scores[k] = v
+                self.guarded = getattr(self, "guarded", 0) + 1
+        return scores
+
+    def turn_jump_gpu(self) -> float:
+        from ..gpu_c7 import turn_jump_gpu
+        from ..stress import stress_views
+
+        views = [v for v in stress_views(self.ctx.model, self.ctx.face) if v.name.split()[0] == "turn30"]
+        jump = turn_jump_gpu(self, views)
+        if abs(jump - JUMP_LIMIT) < self.GUARD_JUMP:
+            jump = turn_jump(self)
+            self.guarded = getattr(self, "guarded", 0) + 1
+        return jump
 
     # ------------------------------------------------------------------ the choice of settings, fast
     def render_parts(self, view, need_c1v: bool) -> dict:

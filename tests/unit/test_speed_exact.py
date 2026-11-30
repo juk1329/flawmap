@@ -171,3 +171,27 @@ def test_masked_percentiles_gpu_sort_equals_numpy(monkeypatch):
     old = masked_percentiles(vals, valid, (50, 25, 80))
     for a, b in zip(old, new):
         assert np.array_equal(a, b, equal_nan=True)
+
+
+def test_iter_frames_select_equals_full(tmp_path, monkeypatch):
+    """decodesel (2026-11-30): frames read through ffmpeg's select filter are the full decode's, bit for bit."""
+    import cv2
+
+    from flawmap.io.stray import iter_frames
+
+    v = tmp_path / "rgb.mp4"
+    wr = cv2.VideoWriter(str(v), cv2.VideoWriter_fourcc(*"mp4v"), 30, (320, 240))
+    rng = np.random.default_rng(0)
+    for k in range(60):
+        img = rng.integers(0, 255, (240, 320, 3), dtype=np.uint8)
+        cv2.circle(img, (40 + 4 * k, 120), 30, (0, 200, 255), -1)
+        wr.write(img)
+    wr.release()
+    idx = [0, 3, 7, 8, 30, 59, 75]
+    for scale in (1.0, 0.5):
+        monkeypatch.setenv("FLAWMAP_TRY", "")
+        a = dict(iter_frames(v, idx, scale))
+        monkeypatch.setenv("FLAWMAP_TRY", "decodesel")
+        b = dict(iter_frames(v, idx, scale))
+        assert sorted(a) == sorted(b) == [0, 3, 7, 8, 30, 59]
+        assert all(np.array_equal(a[i], b[i]) for i in a)

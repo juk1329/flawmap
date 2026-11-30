@@ -22,7 +22,7 @@ from scipy.optimize import least_squares
 from ..geometry.transforms import inv_T, se3_exp
 from ..surface.raycast import RaycastScene
 from .parametric import DeviceSpec, build_device_model
-from .register import _grad, _project, mask_fields, match_edges, silhouette_points
+from .register import _grad, _project, mask_fields, match_edges, silhouette_points_many
 
 GENERIC_PHONE = {"length": 146.7, "width": 71.5, "thickness": 7.6, "corner_radius": 10.0}
 
@@ -76,8 +76,8 @@ def fit_dimensions(spec: DeviceSpec, frames: dict[int, np.ndarray], cams: dict, 
         model = build_device_model(spec_, corner_step=0.5, edge_step=2.0, profile_step=0.3)
         scene = RaycastScene(model.mesh, None)
         data = []
-        for i in views:
-            X, n2 = silhouette_points(scene, cams[i], inv_T(Tw_) @ T_world_cam[i])
+        sils = silhouette_points_many(scene, [(cams[i], inv_T(Tw_) @ T_world_cam[i]) for i in views])
+        for i, (X, n2) in zip(views, sils):
             if len(X) == 0:
                 continue
             if len(X) > max_points_per_view:
@@ -184,10 +184,13 @@ def fit_dimensions_multi(spec: DeviceSpec, passes: list[dict], searches=(10.0, 6
         model = build_device_model(spec_, corner_step=0.5, edge_step=2.0, profile_step=0.3)
         scene = RaycastScene(model.mesh, None)
         data, mdata = [], []
+        pairs = [(k, i) for k, ps in enumerate(passes) for i in ps["views"]]
+        sils = dict(zip(pairs, silhouette_points_many(
+            scene, [(passes[k]["cams"][i], inv_T(Tws_[k]) @ passes[k]["T_world_cam"][i]) for k, i in pairs])))
         for k, ps in enumerate(passes):
             for i in ps["views"]:
                 Twc = ps["T_world_cam"][i]
-                X, n2 = silhouette_points(scene, ps["cams"][i], inv_T(Tws_[k]) @ Twc)
+                X, n2 = sils[(k, i)]
                 if len(X) == 0:
                     continue
                 if len(X) > max_points_per_view:
@@ -337,20 +340,10 @@ def fit_dimensions_multi(spec: DeviceSpec, passes: list[dict], searches=(10.0, 6
 
 
 
-def model_of_run(rep: dict, run_dir=None):
+def model_of_run(rep: dict):
     """The device model a finished run used: the drawing-based one by its slug, or the plate the run
-    measured (``processing.device_estimate``) when no drawing matched, or the capture's own mesh
-    (``--shape mesh``, read from ``run_dir``)."""
+    measured (``processing.device_estimate``) when no drawing matched."""
     from .parametric import DeviceSpec, build_device_model
-
-    if rep.get("device") == "mesh":
-        from pathlib import Path
-
-        from ..shape import mesh_model
-
-        if run_dir is None:
-            raise ValueError("a mesh run's model is read from its folder: pass run_dir")
-        return mesh_model.load(Path(run_dir) / rep.get("processing", {}).get("mesh_model", "mesh_model.npz"))
 
     if rep.get("device") == "template":
         est = rep.get("processing", {}).get("device_estimate")

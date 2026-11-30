@@ -48,7 +48,12 @@ class Candidate:
             shutil.rmtree(self.art)
         self.art.mkdir(parents=True)
         t0 = time.time()
-        stats = self.fit() or {}
+        try:
+            stats = self.fit() or {}
+        finally:
+            from ...utils.gpu import release_cache
+
+            release_cache()         # what the fit cached on the GPU, back to the driver (other jobs share it)
         stats["seconds"] = round(time.time() - t0, 1)
         stats["artifact_mb"] = round(sum(p.stat().st_size for p in self.art.rglob("*") if p.is_file()) / 1e6, 2)
         (self.art / "fit.json").write_text(json.dumps(stats))

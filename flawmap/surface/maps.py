@@ -153,7 +153,21 @@ def collect_samples(model: DeviceModel, geoms: dict[str, ChartGeometry], frames:
                     mask_grow_px: int = 4) -> dict[str, ChartMaps]:
     """Per-view colour samples of each chart. ``masks`` (bool device masks per frame, e.g. SAM 2)
     leave out samples that project outside the device in that frame (grown by ``mask_grow_px`` for
-    the mask's coarse edge), so a slightly misregistered frame cannot bring floor into the texture."""
+    the mask's coarse edge), so a slightly misregistered frame cannot bring floor into the texture.
+    With ``fast("samplesgpu")`` the per-texel work runs on the GPU (``surface.gpu_samples``, 2026-11-30)."""
+    from ..utils.gpu import cuda_ready, release_cache
+
+    if cuda_ready("samplesgpu", need_bytes=2_000_000_000):
+        try:
+            from .gpu_samples import collect_samples_gpu
+
+            return collect_samples_gpu(model, geoms, frames, cams, T_world_cam, T_world_cad, min_cos, depth_scale, masks, mask_grow_px)
+        except Exception as e:     # out of GPU memory and the like: the numpy path below
+            import logging
+
+            logging.getLogger("flawmap.surface").warning(f"colour samples on the GPU failed ({type(e).__name__}: {e}); numpy path")
+        finally:
+            release_cache()
     scene = RaycastScene(model.mesh, T_world_cad)
     order = sorted(frames)
     V = len(order)
@@ -296,6 +310,19 @@ def compute_stats(cm: ChartMaps, good_cos: float = 0.5, min_cos: float = 0.3, ch
 
     Done in chunks of texels: converting all samples to float Lab at once needs ~4 GB for the
     frame chart of a two-pass capture (280 views x 1.2M texels)."""
+    from ..utils.gpu import cuda_ready, release_cache
+
+    if cuda_ready("statsgpu", need_bytes=1_500_000_000):
+        try:
+            from .gpu_samples import compute_stats_gpu
+
+            return compute_stats_gpu(cm, good_cos, min_cos)       # the same arrays on the GPU (2026-11-30)
+        except Exception as e:     # out of GPU memory and the like: numpy below
+            import logging
+
+            logging.getLogger("flawmap.surface").warning(f"statistics on the GPU failed ({type(e).__name__}: {e}); numpy path")
+        finally:
+            release_cache()
     s = cm.samples
     V, N = s.cos.shape
     out = {k: np.empty(N, np.float32) for k in ("L50", "L25", "L80", "a50", "b50")}

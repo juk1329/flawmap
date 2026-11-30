@@ -343,34 +343,69 @@ def rectified_frames(ctx, fg: FaceGrid, frames: list[int]):
     """Each frame (full resolution) rectified onto the face grid, aligned to the inspection texture by
     ECC (affine, at most 4 mm: the cameras' in-plane error): yields (frame, rgb 0-1, valid, shift mm).
     Valid: inside the outline, in the frame, not too grazing, nothing in front (``context.occluded``)."""
+    for i, img in ctx.full_frames(frames):
+        r = rectify_frame(ctx, fg, i, img)
+        if r is not None:
+            yield (i,) + r
+
+
+def rectify_frame(ctx, fg: FaceGrid, i: int, img: np.ndarray):
+    """One frame of ``rectified_frames``: (rgb 0-1, valid, shift mm), or None when it saw too little."""
     P, n, inside = fg.P, fg.n, fg.inside
     rows, cols = fg.shape
-    for i, img in ctx.full_frames(frames):
-        cam = ctx.camera(i)
-        T = np.linalg.inv(ctx.T_cad_cam[i])
-        pc = P @ T[:3, :3].T + T[:3, 3]
-        z = pc[..., 2]
-        mx = (cam.fx * pc[..., 0] / z + cam.cx).astype(np.float32)
-        my = (cam.fy * pc[..., 1] / z + cam.cy).astype(np.float32)
-        to_cam = ctx.T_cad_cam[i][:3, 3][None, None, :] - P
-        cosv = (to_cam @ n) / np.linalg.norm(to_cam, axis=-1)
-        valid = inside & (z > 1) & (cosv > 0.25) & (mx > 2) & (my > 2) & (mx < cam.width - 3) & (my < cam.height - 3)
-        occ = ctx.occluded(i)
-        if occ.any():           # a stand or a hand in front of the plate (context.occluded)
-            sc = ctx.scale
-            valid &= cv2.remap(occ.astype(np.uint8), (mx + 0.5) * sc - 0.5, (my + 0.5) * sc - 0.5, cv2.INTER_NEAREST,
-                               borderMode=cv2.BORDER_CONSTANT, borderValue=0) == 0
-        rect = cv2.remap(img, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE).astype(np.float32) / 255.0
-        M = _ecc(_grad(rect.mean(-1)), fg.g_base, valid & inside)
-        if M is not None and np.hypot(M[0, 2], M[1, 2]) * fg.res <= 4.0:
-            rect = cv2.warpAffine(rect, M, (cols, rows), flags=cv2.INTER_CUBIC + cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
-            valid = cv2.warpAffine(valid.astype(np.uint8), M, (cols, rows), flags=cv2.INTER_NEAREST + cv2.WARP_INVERSE_MAP) > 0
-            shift = float(np.hypot(M[0, 2], M[1, 2]) * fg.res)
-        else:
-            shift = None
-        if valid.sum() < 1000:
-            continue
-        yield i, rect, valid, shift
+    cam = ctx.camera(i)
+    T = np.linalg.inv(ctx.T_cad_cam[i])
+    pc = P @ T[:3, :3].T + T[:3, 3]
+    z = pc[..., 2]
+    mx = (cam.fx * pc[..., 0] / z + cam.cx).astype(np.float32)
+    my = (cam.fy * pc[..., 1] / z + cam.cy).astype(np.float32)
+    to_cam = ctx.T_cad_cam[i][:3, 3][None, None, :] - P
+    cosv = (to_cam @ n) / np.linalg.norm(to_cam, axis=-1)
+    valid = inside & (z > 1) & (cosv > 0.25) & (mx > 2) & (my > 2) & (mx < cam.width - 3) & (my < cam.height - 3)
+    occ = ctx.occluded(i)
+    if occ.any():           # a stand or a hand in front of the plate (context.occluded)
+        sc = ctx.scale
+        valid &= cv2.remap(occ.astype(np.uint8), (mx + 0.5) * sc - 0.5, (my + 0.5) * sc - 0.5, cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=0) == 0
+    rect = cv2.remap(img, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE).astype(np.float32) / 255.0
+    M = _ecc(_grad(rect.mean(-1)), fg.g_base, valid & inside)
+    if M is not None and np.hypot(M[0, 2], M[1, 2]) * fg.res <= 4.0:
+        rect = cv2.warpAffine(rect, M, (cols, rows), flags=cv2.INTER_CUBIC + cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        valid = cv2.warpAffine(valid.astype(np.uint8), M, (cols, rows), flags=cv2.INTER_NEAREST + cv2.WARP_INVERSE_MAP) > 0
+        shift = float(np.hypot(M[0, 2], M[1, 2]) * fg.res)
+    else:
+        shift = None
+    if valid.sum() < 1000:
+        return None
+    return rect, valid, shift
+
+
+def rectified_frames_threaded(ctx, fg: FaceGrid, frames: list[int], work, workers: int = 6, window: int = 10):
+    """``rectified_frames`` with each frame's ``rectify_frame`` and then ``work(i, rect, valid, shift)`` in
+    threads (OpenCV's remap, ECC and warps and numpy release the GIL), while this thread decodes the video.
+    Yields ``(i, work's result)`` for the frames that saw enough, in the order of ``frames``, so whatever is
+    numbered by that order comes out the same as in a loop over ``rectified_frames`` (2026-11-30)."""
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    def job(i, img):
+        r = rectify_frame(ctx, fg, i, img)
+        return None if r is None else work(i, *r)
+
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i, img in ctx.full_frames(frames):
+            pending.append((i, pool.submit(job, i, img)))
+            while len(pending) > window:
+                j, f = pending.popleft()
+                out = f.result()
+                if out is not None:
+                    yield j, out
+        while pending:
+            j, f = pending.popleft()
+            out = f.result()
+            if out is not None:
+                yield j, out
 
 
 def feather_mm(model) -> float:
