@@ -200,8 +200,6 @@ def build_realistic(run_dir: str | Path, progress=None, keep_work: bool = False)
             faces.append(r["face"])
         else:
             failed.append(r["failed"])
-    if not keep_work:
-        shutil.rmtree(work, ignore_errors=True)
     index = {"version": 1, "method": METHOD, "faces": faces, "failed": failed, "seconds": round(time.time() - t0, 1),
              "made": time.strftime("%Y-%m-%d %H:%M")}
     if faces:
@@ -215,4 +213,17 @@ def build_realistic(run_dir: str | Path, progress=None, keep_work: bool = False)
     rep["realistic"] = {k2: index[k2] for k2 in ("method", "seconds", "made")} | {
         "faces": [{k2: f[k2] for k2 in ("face", "web_mb", "seconds", "steps_s", "choice")} for f in faces], "failed": failed}
     (run_dir / "run.json").write_text(json.dumps(rep, indent=1))
+    if faces and fast("realcrack"):
+        # the defects looked for again on the realistic view: hairline cracks and fine scratches glint in its residual
+        # views where the inspection's surface colour hardly changes (detect.realistic_cracks, 2026-12-01)
+        t1 = time.time()
+        try:
+            from ..detect.realistic_cracks import add_to_run
+
+            add_to_run(run_dir, faces, work, log=log.info)
+        except Exception as e:      # the result stands without it
+            log.warning(f"realistic crack check failed: {type(e).__name__}: {e}")
+        STEPS.add("realcrack", time.time() - t1)
+    if not keep_work:
+        shutil.rmtree(work, ignore_errors=True)
     return index

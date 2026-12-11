@@ -59,6 +59,32 @@ FADES = ((12.0, 25.0), (20.0, 35.0), (30.0, 50.0))
 BETAS = (1.0, 0.5, 0.0)
 
 
+def _gain_field(rect: np.ndarray, pred: np.ndarray, valid: np.ndarray, g0: np.ndarray, cells=(8, 4), n0: float = 2000.0):
+    """A view's exposure gain as a smooth field instead of one number per channel (``c7gainfield``, tried
+    2026-11-30, the 11-29 plan's E2 after BilaRF's per-view corrections): per cell of a cells[0] x cells[1] grid over
+    the face the median ratio of the frame to C1, pulled towards the view's own gain ``g0`` by n0 pixels' weight
+    (a cell that saw little keeps g0), clipped like g0, and spread bilinearly between the cells' centres. Phone
+    cameras shade towards the corners and their tone curves act locally, which one gain leaves in the residuals."""
+    import cv2
+
+    rows, cols = valid.shape
+    gr, gc = cells
+    grid = np.empty((gr, gc, 3), np.float32)
+    ratio = rect / np.maximum(pred, 1e-3)
+    for a in range(gr):
+        r0, r1 = a * rows // gr, (a + 1) * rows // gr
+        for b in range(gc):
+            c0, c1 = b * cols // gc, (b + 1) * cols // gc
+            m = valid[r0:r1, c0:c1]
+            n = int(m.sum())
+            if n < 50:
+                grid[a, b] = g0
+                continue
+            med = np.median(ratio[r0:r1, c0:c1][m], axis=0)
+            grid[a, b] = np.clip((n * med + n0 * g0) / (n + n0), *GAIN_RANGE)
+    return cv2.resize(grid, (cols, rows), interpolation=cv2.INTER_LINEAR)
+
+
 class C7Hybrid(C2ULR):
     id = "c7"
     label_ko = "잰 반사 + 실제 프레임 잔차 (C1 위에 C2를 섞음)"
@@ -92,7 +118,7 @@ class C7Hybrid(C2ULR):
             pred = np.zeros(fg.shape + (3,), np.float32)
             pred[sel] = c1.app.render_face(uv, d.astype(np.float32), w.astype(np.float32))
             g = np.clip(np.median(rect[valid] / np.maximum(pred[valid], 1e-3), axis=0), *GAIN_RANGE)
-            res = rect / g - pred
+            res = rect / (_gain_field(rect, pred, valid, g) if fast("c7gainfield") else g) - pred
             m = {"frame": int(i), "center_mm": c.tolist(), "gain": [round(float(x), 4) for x in g], "shift_mm": shift,
                  "valid": round(float(valid.sum() / fg.inside.sum()), 3), "residual_mad": round(float(np.median(np.abs(res[valid]))), 4)}
             return m, 0.5 + 0.5 * res, feathered_alpha(valid, fg.inside, feather_mm=feather_mm(ctx.model))

@@ -189,9 +189,9 @@ def test_iter_frames_select_equals_full(tmp_path, monkeypatch):
     wr.release()
     idx = [0, 3, 7, 8, 30, 59, 75]
     for scale in (1.0, 0.5):
-        monkeypatch.setenv("FLAWMAP_TRY", "")
+        monkeypatch.setenv("FLAWMAP_SLOW", "decodesel")
         a = dict(iter_frames(v, idx, scale))
-        monkeypatch.setenv("FLAWMAP_TRY", "decodesel")
+        monkeypatch.setenv("FLAWMAP_SLOW", "")
         b = dict(iter_frames(v, idx, scale))
         assert sorted(a) == sorted(b) == [0, 3, 7, 8, 30, 59]
         assert all(np.array_equal(a[i], b[i]) for i in a)

@@ -157,7 +157,7 @@ def collect_samples(model: DeviceModel, geoms: dict[str, ChartGeometry], frames:
     With ``fast("samplesgpu")`` the per-texel work runs on the GPU (``surface.gpu_samples``, 2026-11-30)."""
     from ..utils.gpu import cuda_ready, release_cache
 
-    if cuda_ready("samplesgpu", need_bytes=2_000_000_000):
+    if cuda_ready("samplesgpu", need_bytes=1_000_000_000):     # peak about 0.6 GB for 3 M texels (2026-11-30)
         try:
             from .gpu_samples import collect_samples_gpu
 
@@ -312,7 +312,7 @@ def compute_stats(cm: ChartMaps, good_cos: float = 0.5, min_cos: float = 0.3, ch
     frame chart of a two-pass capture (280 views x 1.2M texels)."""
     from ..utils.gpu import cuda_ready, release_cache
 
-    if cuda_ready("statsgpu", need_bytes=1_500_000_000):
+    if cuda_ready("statsgpu", need_bytes=500_000_000):          # chunks sized to the free memory (gpu_samples)
         try:
             from .gpu_samples import compute_stats_gpu
 

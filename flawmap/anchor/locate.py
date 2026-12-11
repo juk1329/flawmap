@@ -40,6 +40,7 @@ from scipy import ndimage as ndi
 from ..geometry.camera import Camera
 from ..geometry.transforms import inv_T
 from .floor_outline import FloorPlate, _fit_rounded_rect, _hp_spread, floor_aim_point
+from ..utils.speed import fast
 
 
 @dataclass
@@ -93,21 +94,48 @@ def floor_plane(cap, ids: list[int], T_world_cam: dict[int, np.ndarray], centre_
         P = P[rng.choice(len(P), 40000, replace=False)]
     best = (0, None)
     cos_max = np.cos(np.radians(max_tilt_deg))
-    for _ in range(iters):
-        a, b, c = P[rng.choice(len(P), 3, replace=False)]
-        n = np.cross(b - a, c - a)
-        nn = np.linalg.norm(n)
-        if nn < 1e-6:
-            continue
-        n /= nn
-        if n[2] < 0:
-            n = -n
-        if n[2] < cos_max:
-            continue
-        inl = np.abs((P - a) @ n) < tol
-        k = int(inl.sum())
-        if k > best[0]:
-            best = (k, inl)
+    if fast("ransacthreads"):
+        # ransacthreads (2026-11-30): the same triples in the same order, each scored by the same expressions in
+        # threads, the first best in that order taken (as anchor.placement._ransac_plane; concurrent BLAS calls
+        # give the same rows, checked)
+        from concurrent.futures import ThreadPoolExecutor
+
+        trips = [P[rng.choice(len(P), 3, replace=False)] for _ in range(iters)]
+
+        def score(t):
+            a, b, c = t
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-6:
+                return None
+            n /= nn
+            if n[2] < 0:
+                n = -n
+            if n[2] < cos_max:
+                return None
+            inl = np.abs((P - a) @ n) < tol
+            return int(inl.sum()), inl
+
+        with ThreadPoolExecutor(8) as pool:
+            for r in pool.map(score, trips):
+                if r is not None and r[0] > best[0]:
+                    best = r
+    else:
+        for _ in range(iters):
+            a, b, c = P[rng.choice(len(P), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-6:
+                continue
+            n /= nn
+            if n[2] < 0:
+                n = -n
+            if n[2] < cos_max:
+                continue
+            inl = np.abs((P - a) @ n) < tol
+            k = int(inl.sum())
+            if k > best[0]:
+                best = (k, inl)
     if best[1] is None:
         return None
     Q = P[best[1]]

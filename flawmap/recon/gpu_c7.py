@@ -213,11 +213,27 @@ def grid_psnr_g_gpu(c7, settings: list, frames: list[int]) -> list:
 
     from .metrics import _grad, align_shift, fit_gain, psnr
 
+    from collections import deque
+
     ctx = c7.ctx
     g7 = GpuC7(c7)
     need_c1v = any(b < 1.0 for _, b in settings)
     per = [[] for _ in settings]
     pool = ThreadPoolExecutor(max_workers=min(len(settings), 9)) if settings else None
+
+    def score(rgb, real, m, g_real):
+        rgb_a, _ = align_shift(rgb, real, m, 6.0, grad_real=g_real)
+        g = fit_gain(rgb_a, real, m)
+        return psnr(np.clip(rgb_a * g, 0, 1), real, m)
+
+    # the next frames are loaded and rendered while the threads score the earlier ones (2026-11-30); the scores
+    # are taken in frame order, so the means are the same numbers (at most three frames' renders in memory)
+    pending = deque()
+
+    def take_oldest():
+        for s, f in enumerate(pending.popleft()):
+            per[s].append(f.result())
+
     try:
         for i in frames:
             view = ctx.view(i)
@@ -234,14 +250,11 @@ def grid_psnr_g_gpu(c7, settings: list, frames: list[int]) -> list:
                     rgb, alpha = g7.render_from(rp, fd, b)
                     rgb = rgb * alpha[..., None] + (1.0 - alpha[..., None]) * 0.5
                     imgs.append(rgb.cpu().numpy())
-
-            def score(rgb, real=real, m=m, g_real=g_real):
-                rgb_a, _ = align_shift(rgb, real, m, 6.0, grad_real=g_real)
-                g = fit_gain(rgb_a, real, m)
-                return psnr(np.clip(rgb_a * g, 0, 1), real, m)
-
-            for s, v in enumerate(pool.map(score, imgs)):
-                per[s].append(v)
+            pending.append([pool.submit(score, rgb, real, m, g_real) for rgb in imgs])
+            while len(pending) > 3:
+                take_oldest()
+        while pending:
+            take_oldest()
     finally:
         if pool is not None:
             pool.shutdown()

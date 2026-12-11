@@ -128,6 +128,7 @@ function evidenceText(d) {
   if (ch.includes('surface line')) parts.push('반사를 뺀 표면색의 가는 선');
   if (ch.includes('fixed glint')) parts.push(`여러 방향(${d.detector.signals?.glint_bins ?? 2}곳)에서 같은 자리에 번쩍임`);
   if (ch.includes('surface spot')) parts.push('반사를 뺀 표면색의 점 자국');
+  if (ch.includes('realistic glint')) parts.push('실물처럼 보기에서 몇 방향으로 볼 때만 번쩍이는 가는 선 (근거 그림은 그 방향의 실제 영상과 반사 모델의 차이)');
   if (!ch && c.appearance) parts.push(d.type === 'crack' || d.type === 'scratch' ? '유리 위의 가는 선' : '도장이 벗겨진 색');
   return parts.join(', ');
 }
@@ -178,7 +179,10 @@ function select(id, moveCamera) {
   for (const p of pinEls) p.el.classList.toggle('selected', p.d.id === id);
   const d = defects.find((x) => x.id === id);
   if (!d) return;
-  if (real.on) setReal(false);      // defects are judged on the inspection texture
+  // defects are judged on the inspection texture, except the hairline cracks found on the realistic view itself:
+  // those show there (setReal does nothing when the realistic view is not loaded)
+  const onReal = (d.detector?.channel || '').includes('realistic glint');
+  if (real.on !== onReal) setReal(onReal);
   showDetail(d);
   openLoupe(d);
   if (moveCamera && mode === 'model') flyTo(d);

@@ -30,11 +30,11 @@ def main():
 
     bad = 0
     res = {}
-    os.environ["FLAWMAP_TRY"] = "locategpu"
+    os.environ["FLAWMAP_SLOW"] = ""
     locate.footprint(masks, cams, Twc, 0.0, -230.0, 230.0, 0.5, 920)          # GPU kernels built and checked once
     floor_outline._hp_spread(small, cams, Twc, ids, 0.0, -230.0, 230.0, 1.0, 460, 1.0)
-    for name, try_ in (("numpy", ""), ("gpu", "locategpu")):
-        os.environ["FLAWMAP_TRY"] = try_
+    for name, slow in (("numpy", "locategpu"), ("gpu", "")):
+        os.environ["FLAWMAP_SLOW"] = slow
         t = time.perf_counter()
         fp = [locate.footprint(masks, cams, Twc, z, -230.0, 230.0, 0.5, 920) for z in (0.0, 3.5)]
         t_fp = time.perf_counter() - t

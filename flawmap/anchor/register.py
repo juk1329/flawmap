@@ -57,10 +57,33 @@ class Registration:
         return {"T_world_cad": self.T_world_cad, "rounds": self.rounds, "per_view": self.per_view}
 
 
+_GRADS: dict = {}
+
+
 def _grad(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if fast("gradcache"):
+        # gradcache (2026-11-30): the pose fits of a pass (the size estimate's and the run's, five joint fits each, and
+        # the registrations) take the gradients of the same keyframes again and again (360 times on cc53). Kept per
+        # frame array (the entry holds the array, so its id stays its own), the last 64 (22 MB each at 1920x1440),
+        # read-only; dropped when the poses are done (pipeline)
+        got = _GRADS.get(id(img))
+        if got is not None and got[0] is img:
+            return got[1]
     g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32) if img.ndim == 3 else img.astype(np.float32)
     g = cv2.GaussianBlur(g, (0, 0), 1.0)
-    return cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / 8.0, cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    out = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / 8.0, cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+    if fast("gradcache"):
+        for a in out:
+            a.flags.writeable = False
+        if len(_GRADS) >= 64:
+            _GRADS.pop(next(iter(_GRADS)), None)
+        _GRADS[id(img)] = (img, out)
+    return out
+
+
+def release_grads() -> None:
+    """Drops the kept gradients (``gradcache``) once the pose fits are done."""
+    _GRADS.clear()
 
 
 def _bilinear(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -119,6 +142,11 @@ def _contour_start(scene_cad: RaycastScene, cam: Camera, T_cad_cam: np.ndarray, 
     too little of the model."""
     c = cam.scaled(scale)
     m = scene_cad.cast_hit(c, T_cad_cam, step=1).astype(np.uint8)
+    return _contour_from_mask(m, scale, every)
+
+
+def _contour_from_mask(m: np.ndarray, scale: float, every: int):
+    """The image part of ``_contour_start`` (the cast's mask -> contour pixels and normals)."""
     if m.sum() < 50:
         return None
     border = m & (1 - cv2.erode(m, np.ones((3, 3), np.uint8)))
@@ -172,7 +200,18 @@ def silhouette_points_many(scene_cad: RaycastScene, items: list, scale: float = 
     overhead, some 16 s of an iPad inspection)."""
     if not fast("silbatch") or getattr(scene_cad, "_warp", None) is None:
         return [silhouette_points(scene_cad, c, T, scale, every, bisect) for c, T in items]
-    starts = [_contour_start(scene_cad, c, T, scale, every) for c, T in items]
+    if fast("contourthreads") and len(items) > 1:
+        # contourthreads (2026-11-30): the casts stay on this thread one after another (the GPU), and each view's
+        # mask goes on to the same image steps (``_contour_from_mask``) in a thread while the next view is cast
+        # (blur, Sobel and findNonZero were 5.9 s of the 14.5 s of a cc53 inspection's contour starts)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(6) as pool:
+            futs = [pool.submit(_contour_from_mask, scene_cad.cast_hit(c.scaled(scale), T, step=1).astype(np.uint8), scale, every)
+                    for c, T in items]
+            starts = [f.result() for f in futs]
+    else:
+        starts = [_contour_start(scene_cad, c, T, scale, every) for c, T in items]
     live = [k for k, st in enumerate(starts) if st is not None]
     if not live:
         return [(np.zeros((0, 3)), np.zeros((0, 2))) for _ in items]

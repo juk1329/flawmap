@@ -44,7 +44,10 @@ DEFAULTS = {"line_thr": 2.0, "line_min_len": 2.0, "spot_dl": 3.0, "spot_min_area
             "glint_min_bins": 2, "edge_mm": 4.0, "part_mm": 2.5, "design_dl": 8.0, "design_min_area": 20.0, "design_solidity": 0.4,
             "design_share": 0.4, "min_bins": 3, "min_mask_views": 2, "print_seed_dl": 6.0,
             # crackline (tried 2026-11-30): long faint curves, a contrario (detect.lines)
-            "crack_log10_nfa": -10.0, "crack_min_len": 5.0, "crack_design_mm": 2.0}
+            "crack_log10_nfa": -3.0, "crack_min_len": 10.0, "crack_design_mm": 2.0,
+            # a crack is a line, not an edge (mosaic seams), and darker than the faint curves of a clean face; curves
+            # running along the outline within crack_edge_mm of the support's border are the edge's shading
+            "crack_max_step_ratio": 1.0, "crack_min_depth": 1.0, "crack_edge_mm": 12.0, "crack_edge_deg": 15.0}
 
 
 @dataclass
@@ -214,7 +217,17 @@ def chart_scores(cm: ChartMaps, dec, cfg: dict | None = None, raised: np.ndarray
 
         sup = valid & inner & ~edge & ~ndi.binary_dilation(dm, iterations=max(1, int(round(cfg["crack_design_mm"] / res))))
         crack = np.zeros(L.shape, np.float32)
+        to_border = ndi.distance_transform_edt(valid & inner) * res          # mm to the support's outline
         for cv in crack_curves(L, sup, res, response_valid=valid & inner, log10_eps=0.0):
+            if cv.length_mm < cfg["crack_min_len"] or cv.depth < cfg["crack_min_depth"] \
+                    or cv.step > cfg["crack_max_step_ratio"] * cv.depth:
+                continue
+            if float(np.median(to_border[cv.rows, cv.cols])) < cfg["crack_edge_mm"]:
+                # along the outline? The face charts are rounded rectangles: their sides run along the chart's axes
+                d = np.stack([cv.cols - cv.cols.mean(), cv.rows - cv.rows.mean()], 1).astype(float)
+                ang = np.degrees(np.arctan2(*np.linalg.svd(d, full_matrices=False)[2][0][::-1])) % 90.0
+                if min(ang, 90.0 - ang) < cfg["crack_edge_deg"]:
+                    continue
             crack[cv.rows, cv.cols] = np.maximum(crack[cv.rows, cv.cols], 10.0 * cv.log10_nfa / cfg["crack_log10_nfa"])
     return ChartScores(line, spot, glint, nbins, dm, edge, valid, alb, crack), recs
 

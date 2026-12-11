@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The realistic view built twice by the same code on the same, frozen C1, the second time with switches of
-# the 2026-11-29 plan turned on (FLAWMAP_TRY=<names>), so whatever they change after C1 shows (residual
-# views, choice of settings, turntable check, export). The 11-26 version, check_frozen_c1.sh, compares two
+# The realistic view built twice by the same code on the same, frozen C1: first with the named switches off
+# (FLAWMAP_SLOW=<names>; trial switches are off anyway), then on (FLAWMAP_TRY=<names>), so whatever they
+# change after C1 shows (residual views, choice of settings, turntable check, export). The 11-26 version, check_frozen_c1.sh, compares two
 # code folders instead.
 #
 #   bash scripts/timing/check_frozen_c1_try.sh <run with kept work> <code dir> <out dir> <FLAWMAP_TRY names>
@@ -26,10 +26,10 @@ for ver in old new; do
   done
 done
 for ver in old new; do
-  t=""; [ "$ver" = new ] && t=$try
-  echo "$(date '+%F %T') $ver: flawmap realistic (FLAWMAP_TRY=$t)"
+  t=""; sl=$try; [ "$ver" = new ] && t=$try && sl=""
+  echo "$(date '+%F %T') $ver: flawmap realistic (FLAWMAP_TRY=$t FLAWMAP_SLOW=$sl)"
   t0=$(date +%s)
-  (cd "$code" && FLAWMAP_TRY="$t" PYTHONPATH="$code" python -m flawmap.cli realistic "$out/$ver" --keep-work) > "$out/$ver.log" 2>&1
+  (cd "$code" && FLAWMAP_TRY="$t" FLAWMAP_SLOW="$sl" PYTHONPATH="$code" python -m flawmap.cli realistic "$out/$ver" --keep-work) > "$out/$ver.log" 2>&1
   echo "$(date '+%F %T') $ver: rc $? in $(( $(date +%s) - t0 )) s"
 done
 cd "$ROOT"

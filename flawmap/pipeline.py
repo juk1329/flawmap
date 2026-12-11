@@ -25,7 +25,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from .anchor.parametric import CHARTS, PARTS, DeviceSpec, build_device_model, rest_pose
-from .anchor.register import edge_residuals, register_device
+from .anchor.register import edge_residuals, register_device, release_grads
 from .detect.appearance import Region, detect_all
 from .detect.outline import dents_to_regions, merge_dents_with_chips, outline_dents, outline_profile, outline_samples
 from .evidence.select import persistence, pick_diverse, project_region, region_outline, render_evidence, view_scores
@@ -223,11 +223,12 @@ class _Stages:
     faces) inspections with the 2026-11-30 speed work, per pass where the work is per pass (until then the
     bar stood still through the first 90 s: locating and sizing were not in the schedule, and the weights were
     the 2026-11-16 synthetic demo's). A stage a run does not have is passed over."""
-    PRE = {"locate": 25.0}
-    SIZE = 40.0
-    PREP = {"decode": 1.0, "poses": 25.0, "register": 4.0}
-    SAMPLES = 10.0
-    FINAL = {"texture": 45.0, "detect": 14.0, "evidence": 5.0, "bundle": 5.0}
+    # per-pass means of the final timing's new-code runs (cc53 and ex3, two each, 2026-11-30)
+    PRE = {"locate": 20.0}
+    SIZE = 30.0
+    PREP = {"decode": 1.0, "poses": 14.0, "register": 2.0}
+    SAMPLES = 8.0
+    FINAL = {"texture": 38.0, "detect": 10.0, "evidence": 4.0, "bundle": 3.0}
 
     def __init__(self, n_passes: int, cb: Progress | None, locate: bool = False, size: bool = False):
         n = max(n_passes, 1)
@@ -613,9 +614,10 @@ def prepare_stray_pass(p: PassInput, p_i: int, model, board: BoardSpec, keyframe
                         {_gid(p_i, i): Tcad[i] for i in poses.frames},
                         {_gid(p_i, i): quality[i]["sharpness"] for i in poses.frames}, info, p.root / "rgb.mp4", rep, s_p, r_p, pose_mode,
                         p.exclude, (other["face"],) if other["use"] else ())
-    # posewarm: this pass's joint fit may start a later fit of the same pass (the size estimate's, for the run)
+    # posewarm: this pass's joint fit may start a later fit of the same pass (the size estimate's, for the run); the
+    # later fit decides the 180-degree twin by its own trials and turns this pose to match
     prep._warm = None
-    if not use_board and getattr(bl, "fit", None) is not None and getattr(bl, "twin_clear", None):
+    if not use_board and getattr(bl, "fit", None) is not None:
         prep._warm = {"T_world_cad": bl.T_world_cad, "knots": bl.fit.knots}
     if p.exclude:
         rep["held_out_frames"] = len(p.exclude)
@@ -868,8 +870,15 @@ def run(passes: list[PassInput], device: str, out: str | Path, keyframes: int = 
         refine: str | None = None, sharp_views: bool = False, segment: bool = False) -> dict:
     """Process one device from Stray Scanner passes. ``progress(stage, fraction, note)`` is called
     along the way; ``meta`` (inspection id, code version, input hashes) is stored with the result.
-    ``board_path``: the capture board's YAML (default the A3 board; tablets lie on the A2 mat)."""
+    ``board_path``: the capture board's YAML (default the A3 board; tablets lie on the A2 mat).
+
+    The passes are taken back first, whatever order they come in (2026-12-01): the joint fits share rows across
+    passes, and the order of those rows decided near-ties in the size estimate and a screen's 180-degree twin.
+    The service stored a two-face upload screen first and got another size, corner radius and screen heading
+    than every back-first run the work was checked on (ex3: corner 5.1 instead of 8.0 mm, the screen upside
+    down against the back)."""
     out = Path(out)
+    passes = sorted(passes, key=lambda p: 0 if p.face_up == "back" else 1)
     early = _start_browser_videos(passes, out) if fast("videoearly") else {}
     try:
         return _run(passes, device, out, keyframes, reg_views, detect_cfg, board_square_mm, poses, progress, meta, board_path,
@@ -978,6 +987,7 @@ def _run(passes: list[PassInput], device: str, out: Path, keyframes: int, reg_vi
                                    segment=segment, outline=anchor != "template" or not fast("skipunused"), warm=warm.get(p.name))
                 for p_i, p in enumerate(passes)]
     clear_decoded()
+    release_grads()
     for pp in prepared:
         log.info(f"[{pp.name}] done in {pp.report['seconds']:.0f}s")
     meta.setdefault("quality", {"refine": refine, "sharp_views": sharp_views, "segment": segment})
@@ -1240,7 +1250,24 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
     # the faces with a decomposition get the multi-view detector below and their detect_all regions were
     # dropped, so they are not run there (2026-11-26; detect_all treats each chart on its own)
     det_maps = {c: cm for c, cm in maps.items() if c not in face_mv} if fast("detectskip") else maps
-    regions, scores = detect_all(det_maps, model, detect_cfg)
+    mv_out = {}
+    if face_mv and fast("detectthreads"):
+        # detectthreads (2026-11-30): the band's detectors and each face's multi-view detector are independent;
+        # they run side by side and their results are taken in the same order as before
+        from concurrent.futures import ThreadPoolExecutor
+
+        from .detect.multiview import multiview_regions
+
+        with ThreadPoolExecutor(2 + len(face_mv)) as pool:
+            f_all = pool.submit(detect_all, det_maps, model, detect_cfg)
+            f_mv = {c: pool.submit(multiview_regions, maps[c], decomp[c], detect_cfg, raised=getattr(model, "_raised", {}).get(c))
+                    for c in face_mv}
+            f_rar = pool.submit(face_rarity_maps, albedo, maps, face_mv, out)     # reads only the surface colour
+            regions, scores = f_all.result()
+            mv_out = {c: f.result() for c, f in f_mv.items()}
+            mv_out["_rarity"] = f_rar.result()
+    else:
+        regions, scores = detect_all(det_maps, model, detect_cfg)
     design_regions, design_records, rarity_maps = [], {}, {}
     if face_mv:
         # faces with a decomposition: the multi-view detector (surface marks, fixed glints, design elements)
@@ -1248,7 +1275,8 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
 
         regions = [r for r in regions if r.chart not in face_mv]
         for c in face_mv:
-            dfs, des, _, recs = multiview_regions(maps[c], decomp[c], detect_cfg, raised=getattr(model, "_raised", {}).get(c))
+            dfs, des, _, recs = mv_out[c] if c in mv_out else \
+                multiview_regions(maps[c], decomp[c], detect_cfg, raised=getattr(model, "_raised", {}).get(c))
             for r in dfs:
                 if r.kind == "chip":
                     r.kind = "spot"
@@ -1258,7 +1286,7 @@ def process(prepared: list[PreparedPass], model, out: Path, device: str, detect_
         report["design_elements"] = design_records
         log.info("multi-view detection: " + ", ".join(f"{c}: {sum(r.chart == c for r in regions)} defects, "
                                                     f"{sum(r.chart == c for r in design_regions)} set aside as design" for c in face_mv))
-        rarity_maps = face_rarity_maps(albedo, maps, face_mv, out)
+        rarity_maps = mv_out["_rarity"] if "_rarity" in mv_out else face_rarity_maps(albedo, maps, face_mv, out)
     regions = merge_regions(regions, maps)
     if anchor == "template":
         regions, dropped = drop_mirror_symmetric(regions, maps)

@@ -25,6 +25,8 @@ and a smooth drift, a wrong edge in single views is outvoted.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import os
 from dataclasses import dataclass, field
 
@@ -34,6 +36,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from ..anchor.parametric import _resample_closed, outward_normals, rest_pose
+from .lsq_qr import qr_svd
 from ..anchor.register import (_grad, _project, mask_fields, mask_weight_for, match_edges, register_device, silhouette_points,
                                silhouette_points_many)
 from ..geometry.camera import Camera
@@ -552,10 +555,11 @@ def joint_fit(model, face_up: str, frames: dict[int, np.ndarray], cams: dict[int
             hi = np.r_[np.full(4, np.inf), kb, np.full(ns, np.inf)]
             q = np.clip(q, lo + 1e-9, hi - 1e-9)
             bounds = (lo, hi)
-        sol = least_squares(residuals, q, jac=jac_exact if fast("posejac") else "2-point", loss="huber", f_scale=huber_px,
-                            max_nfev=30, bounds=bounds,
-                            x_scale=np.r_[0.05, 0.2, 0.2, 0.2, np.tile(np.r_[1e-3, 1e-3, 1e-3, 0.2, 0.2, 0.2], n_knots - 1),
-                                          np.full(ns, 3e-3)])
+        with (qr_svd() if fast("lsqqr") else nullcontext()):
+            sol = least_squares(residuals, q, jac=jac_exact if fast("posejac") else "2-point", loss="huber", f_scale=huber_px,
+                                max_nfev=30, bounds=bounds,
+                                x_scale=np.r_[0.05, 0.2, 0.2, 0.2, np.tile(np.r_[1e-3, 1e-3, 1e-3, 0.2, 0.2, 0.2], n_knots - 1),
+                                              np.full(ns, 3e-3)])
         q = sol.x
         r1 = residuals(q)[:n_data]
         info = {"round": rnd, "search_px": S, "n_points": int(n_data), "n_views": len(data),

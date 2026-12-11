@@ -32,6 +32,7 @@ import cv2
 import numpy as np
 
 from ..geometry.transforms import inv_T, make_T, rot_z
+from ..utils.speed import fast
 
 
 @dataclass
@@ -88,16 +89,38 @@ def _central_points(cap, ids, T_world_cam, window: float = 0.34, stride: int = 2
 def _ransac_plane(X: np.ndarray, th: float = 3.0, iters: int = 600, seed: int = 0) -> tuple[np.ndarray, float, np.ndarray]:
     rng = np.random.default_rng(seed)
     best, bestn = None, -1
-    for _ in range(iters):
-        a, b, c = X[rng.choice(len(X), 3, replace=False)]
-        n = np.cross(b - a, c - a)
-        nn = np.linalg.norm(n)
-        if nn < 1e-9:
-            continue
-        n /= nn
-        k = int((np.abs((X - a) @ n) < th).sum())
-        if k > bestn:
-            best, bestn = (n, a), k
+    if fast("ransacthreads"):
+        # ransacthreads (2026-11-30): the same triples drawn in the same order, each scored by the same expressions
+        # in threads (numpy lets go of the GIL), and the first best in that order taken as in the loop below
+        # (6 s of a cc53 locate under load)
+        from concurrent.futures import ThreadPoolExecutor
+
+        trips = [X[rng.choice(len(X), 3, replace=False)] for _ in range(iters)]
+
+        def score(t):
+            a, b, c = t
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-9:
+                return None
+            n /= nn
+            return n, a, int((np.abs((X - a) @ n) < th).sum())
+
+        with ThreadPoolExecutor(8) as pool:
+            for r in pool.map(score, trips):
+                if r is not None and r[2] > bestn:
+                    best, bestn = (r[0], r[1]), r[2]
+    else:
+        for _ in range(iters):
+            a, b, c = X[rng.choice(len(X), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-9:
+                continue
+            n /= nn
+            k = int((np.abs((X - a) @ n) < th).sum())
+            if k > bestn:
+                best, bestn = (n, a), k
     n, a = best
     inl = np.abs((X - a) @ n) < th
     Y = X[inl]

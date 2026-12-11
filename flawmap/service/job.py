@@ -26,8 +26,10 @@ STAGE_KO = {
 # the inspection's share of a Stray capture's processing time; the realistic view takes the rest
 # (the Galaxy of 2026-11-20: 915 s and 1,518 s). Before this the bar ran to 100 % twice. 0.55 is the
 # median of the 11 Stray inputs timed after the 2026-11-26 speed work (0.37-0.64; it was 0.42 before:
-# the realistic view gained more, its two faces now run side by side). Progress display only.
-INSPECTION_SHARE = 0.55
+# the realistic view gained more, its two faces now run side by side). 2026-11-30: 0.35, the final timing's
+# new-code runs (cc53 0.32 / 0.38, ex3 0.30 / 0.34): the inspection gained more this time. 2026-12-01: 0.5 with C1
+# on the GPU and the crack check on the realistic view (cc53 0.53, ex3 0.45). Progress display only.
+INSPECTION_SHARE = 0.5
 
 
 def code_version() -> str:

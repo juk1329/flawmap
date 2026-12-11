@@ -136,9 +136,14 @@ def compute_stats_gpu(cm, good_cos: float = 0.5, min_cos: float = 0.3, chunk: in
     ``maps.masked_percentiles`` (+inf for unseen rows, sort, index round((q / 100) (n - 1)))."""
     import torch
 
+    from ..utils.gpu import free_bytes
+
     dev = "cuda"
     s = cm.samples
     V, N = s.cos.shape
+    # texels per chunk from the free memory (about 48 bytes per view and texel at the peak, the sorts included), so
+    # a crowded GPU gets smaller chunks instead of running out (2026-11-30); each texel's numbers do not depend on it
+    chunk = int(max(20_000, min(chunk, 0.5 * free_bytes() / (48.0 * max(V, 1)))))
     out = {k: np.empty(N, np.float32) for k in ("L50", "L25", "L80", "a50", "b50")}
     rgb50 = np.empty((N, 3), np.float32)
     n_seen = np.empty(N, np.int32)

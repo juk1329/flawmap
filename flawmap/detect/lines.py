@@ -44,6 +44,8 @@ class Curve:
     n_samples: int              # independent points along it
     log10_nfa: float
     mean_z: float
+    depth: float = 0.0          # median of (mean of the two sides 0.4-1.0 mm out) - centre, lightness units of L
+    step: float = 0.0           # median |side - other side|: an edge (a seam of the mosaic) has step ~ depth or more
 
 
 def _kernel(theta: float, s_across: float, s_along: float) -> np.ndarray:
@@ -164,6 +166,37 @@ def crack_curves(L: np.ndarray, support: np.ndarray, res: float, response_valid:
         p = np.maximum(1.0 - np.searchsorted(tail, zs) / len(tail), 1.0 / len(tail))
         lg = log_tests + float(np.sum(np.log10(np.minimum(1.0, b * p))))
         if lg <= log10_eps:
-            out.append(Curve(r, c, ext, len(keep), lg, float(zz.mean())))
+            dep, stp = line_profile(L, sup, res, r, c)
+            out.append(Curve(r, c, ext, len(keep), lg, float(zz.mean()), dep, stp))
     out.sort(key=lambda cv: cv.log10_nfa)
     return out
+
+
+def line_profile(L: np.ndarray, support: np.ndarray, res: float, r: np.ndarray, c: np.ndarray, step_px: int = 3) -> tuple[float, float]:
+    """Is a curve a line or an edge? The lightness across it every ``step_px`` texels along (local direction from the
+    curve's texels within 1 mm): depth = mean of the two sides (0.4-1.0 mm out) minus the centre (+-0.15 mm), and
+    step = |one side - the other|. A crack or a scratch is a line (step well under the depth); the seams of the
+    surface-colour mosaic are edges (on the cc53 iPad back 2026-11-30: step/depth 1.1-4.6 for the seams, 0.4-0.6 for
+    the scratch)."""
+    H, W = L.shape
+    offs = np.arange(-10, 11) * (0.1 / res)
+    pts = np.stack([c, r], 1).astype(float)
+    deps, stps = [], []
+    for j in range(0, len(r), step_px):
+        near = np.hypot(pts[:, 0] - pts[j, 0], pts[:, 1] - pts[j, 1]) < 1.0 / res
+        q = pts[near] - pts[near].mean(0)
+        if len(q) < 3:
+            continue
+        _, _, vt = np.linalg.svd(q, full_matrices=False)
+        ac, ar = -vt[0][1], vt[0][0]
+        rr = np.clip(np.round(r[j] + offs * ar).astype(int), 0, H - 1)
+        cc = np.clip(np.round(c[j] + offs * ac).astype(int), 0, W - 1)
+        if not support[rr, cc].all():
+            continue
+        pr = L[rr, cc]
+        sm, sp = pr[0:7].mean(), pr[14:21].mean()
+        deps.append(0.5 * (sm + sp) - pr[8:13].min())
+        stps.append(abs(sp - sm))
+    if len(deps) < 5:
+        return 0.0, float("inf")
+    return float(np.median(deps)), float(np.median(stps))

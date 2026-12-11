@@ -28,10 +28,10 @@ def main():
     box = {i: {"box": (w * 0.3, h * 0.3, w * 0.7, h * 0.7)} for i in pids}
     pts = {i: {"points": np.array([[w / 2, h / 2]]), "labels": np.array([1])} for i in pids}
     res, times = {}, {}
-    os.environ["FLAWMAP_TRY"] = "sam2gpu"
+    os.environ["FLAWMAP_SLOW"] = ""
     dm.track_device({i: frames[i] for i in ids[:8]}, {ids[0]: pts[ids[0]]}, log=lambda *_: None)     # model built and warm
-    for name, try_ in (("plain", "sam2gpu"), ("features kept", "sam2gpu,sam2feat")) * 2:       # ABAB
-        os.environ["FLAWMAP_TRY"] = try_
+    for name, slow in (("plain", "sam2feat"), ("features kept", "")) * 2:       # ABAB
+        os.environ["FLAWMAP_SLOW"] = slow
         dm.release()
         t = time.perf_counter()
         a = dm.track_device(frames, pts, log=lambda *_: None)

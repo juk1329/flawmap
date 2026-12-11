@@ -30,14 +30,14 @@ def main():
         Tp[:3, 3] += rng.normal(0, 0.5, 3)
         items.append((ctx.camera(i), Tp))
     from flawmap.anchor import register
-    os.environ["FLAWMAP_TRY"] = ""
+    os.environ["FLAWMAP_SLOW"] = "silbatch,hitgpu"
     scene = RaycastScene(ctx.model.mesh, None)
     register.silhouette_points(scene, *items[0])
     t = time.perf_counter()
     old = [register.silhouette_points(scene, c, T) for c, T in items]
     t_old = time.perf_counter() - t
     old1 = [register.silhouette_points(scene, c, T, every=1) for c, T in items[:6]]
-    os.environ["FLAWMAP_TRY"] = "silbatch,hitgpu"
+    os.environ["FLAWMAP_SLOW"] = ""
     register.silhouette_points_many(scene, items[:2])
     t = time.perf_counter()
     new = register.silhouette_points_many(scene, items)
